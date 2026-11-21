@@ -190,7 +190,7 @@ pub fn cmd_upgrade(args: &[String]) -> crate::Cmd {
     {
         eprintln!(
             "\nenvstow: run the PowerShell installer to upgrade:\n\
-             \x20  powershell -c \"irm https://github.com/jhnhnsn/envstow/releases/latest/download/envstow-installer.ps1 | iex\""
+             \x20  powershell -c \"irm https://github.com/jhnhnsn/envstow/releases/latest/download/envstow-installer.ps1 | Out-String | iex\""
         );
         Ok(())
     }

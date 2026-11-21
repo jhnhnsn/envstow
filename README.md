@@ -179,7 +179,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/jhnhnsn/envstow/release
 **Windows** (PowerShell):
 
 ```powershell
-powershell -c "irm https://github.com/jhnhnsn/envstow/releases/latest/download/envstow-installer.ps1 | iex"
+powershell -c "irm https://github.com/jhnhnsn/envstow/releases/latest/download/envstow-installer.ps1 | Out-String | iex"
 ```
 
 Already have envstow? **`envstow upgrade`** installs the latest release (or `envstow upgrade --check`
