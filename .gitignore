@@ -1,8 +1,9 @@
 # Never commit plaintext secrets or private keys.
-# This is the envstow tool's OWN repo — it does not carry a real secret store. If you dogfood
-# envstow here (`envstow init`), the generated .envstow/ dir is ignored so it isn't committed.
-# (In a normal project that USES envstow, you DO commit the .envstow/ dir.)
-/.envstow/
+# .envstow/ is not ignored: this repo may commit its own store as a live example. Such a store
+# must hold only demo values — never put a real secret in it.
+
+# Per-machine agent instructions; kept local, not published.
+/CLAUDE.md
 
 # Decrypted / plaintext env files
 *.dec.env
