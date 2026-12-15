@@ -133,7 +133,9 @@ fn main() {
              `envstow delete <NAME>` to remove.",
         )),
         Some("list") => cmd_list(&args[1..]),
-        Some("pubkey") => cmd_pubkey(),
+        Some("pubkey") => cmd_pubkey(&args[1..]),
+        Some("keygen") => cmd_keygen(&args[1..]),
+        Some("migrate") => cmd_migrate(&args[1..]),
         Some("unlock") => session::cmd_unlock(&args[1..]),
         Some("run") => session::cmd_run(&args[1..]),
         Some("env") => session::cmd_env(&args[1..]),
@@ -529,14 +531,163 @@ fn render_list(names: &[&str], style: ListStyle) -> String {
     out
 }
 
-/// `envstow pubkey` — print YOUR age public key (derived from your identity), so you can share
-/// it with a collaborator who will `add-recipient` it. The public key is not a secret; it is
-/// always safe to print, even under an agent.
-fn cmd_pubkey() -> Cmd {
-    let secret = layout::read_identity_secret()?;
-    let public = crypto::public_from_secret(&secret)
+/// `envstow pubkey [--clipboard]` — print YOUR age public key (derived from your identity), so
+/// you can share it with a collaborator who will `add-recipient` it. The public key is not a
+/// secret; it is always safe to print, even under an agent.
+///
+/// With several keys in the identity file this is the primary one: the post-quantum key if there
+/// is one. A PQ key is ~1,960 characters, which is easy to mangle when copied out of a terminal,
+/// so `--clipboard` puts it straight on the OS clipboard instead.
+fn cmd_pubkey(args: &[String]) -> Cmd {
+    let to_clipboard = match args {
+        [] => false,
+        [a] if a == "--clipboard" || a == "-c" => true,
+        _ => return Err(AppError::usage("usage: envstow pubkey [--clipboard]")),
+    };
+    let identities = store::load_identities()
         .map_err(|e| AppError::msg(format!("identity is unreadable: {e}")))?;
-    println!("{public}");
+    let Some(primary) = identities.first() else {
+        return Err(AppError::msg("identity file has no keys."));
+    };
+    let public = primary.public();
+    if primary.kind() == crypto::KeyKind::Legacy {
+        eprintln!(
+            "⚠️  this is a legacy (non-post-quantum) key. Run `envstow keygen` to add a \
+             post-quantum one."
+        );
+    }
+    if to_clipboard {
+        write_clipboard(&public).map_err(AppError::msg)?;
+        eprintln!(
+            "copied your public key ({}) to the clipboard.",
+            crypto::abbreviate_key(&public)
+        );
+    } else {
+        println!("{public}");
+    }
+    Ok(())
+}
+
+/// The platform's clipboard-copy commands, tried in order until one runs. Each reads the text to
+/// copy from stdin. Counterpart of [`CLIPBOARD_CMDS`].
+#[cfg(target_os = "macos")]
+const CLIPBOARD_COPY_CMDS: &[(&str, &[&str])] = &[("pbcopy", &[])];
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const CLIPBOARD_COPY_CMDS: &[(&str, &[&str])] = &[
+    ("wl-copy", &[]),
+    ("xclip", &["-selection", "clipboard", "-i"]),
+    ("xsel", &["--clipboard", "--input"]),
+];
+
+#[cfg(windows)]
+const CLIPBOARD_COPY_CMDS: &[(&str, &[&str])] = &[(
+    "powershell",
+    &["-NoProfile", "-Command", "$input | Set-Clipboard"],
+)];
+
+/// Put `text` on the OS clipboard, via stdin so it never touches a command line. Only used for
+/// public keys today.
+fn write_clipboard(text: &str) -> Result<(), String> {
+    use std::process::Stdio;
+    let mut missing = Vec::new();
+    for (program, args) in CLIPBOARD_COPY_CMDS {
+        let child = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(*program);
+                continue;
+            }
+            Err(e) => return Err(format!("could not run {program}: {e}")),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("could not write to {program}: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{program} failed: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("{program} failed to set the clipboard")
+        } else {
+            format!("{program}: {err}")
+        });
+    }
+    Err(format!(
+        "no clipboard tool found (tried: {}). Run `envstow pubkey` and copy the output instead.",
+        missing.join(", ")
+    ))
+}
+
+/// Make sure the identity file holds a post-quantum key, creating or extending it as needed.
+/// Returns that PQ public key and whether this call created it.
+///
+/// Three starting points:
+///   * no identity file — write a new one holding one PQ key;
+///   * a legacy key only (from envstow ≤ 0.2.x) — APPEND a PQ key and keep the legacy one, which
+///     is still the only thing that opens unmigrated stores and every old commit;
+///   * a PQ key already — nothing to do.
+fn ensure_pq_identity() -> Result<(String, bool), AppError> {
+    match store::load_identities() {
+        Ok(ids) => {
+            if let Some(pq) = ids.iter().find(|i| i.kind() == crypto::KeyKind::Pq) {
+                return Ok((pq.public(), false));
+            }
+            let (public, mut secret) = crypto::generate_keypair();
+            let result = layout::append_identity(&secret);
+            secret.zeroize();
+            let path = result
+                .map_err(|e| AppError::msg(format!("could not add a key to your identity: {e}")))?;
+            eprintln!(
+                "added a post-quantum key to {} (your legacy key stays: it opens older stores)",
+                path.display()
+            );
+            Ok((public, true))
+        }
+        Err(e) if layout::identity_path().exists() => Err(AppError::msg(format!(
+            "existing identity is unreadable: {e}"
+        ))),
+        Err(_) => {
+            let (public, mut secret) = crypto::generate_keypair();
+            let result = layout::write_new_identity(&secret);
+            secret.zeroize();
+            let path =
+                result.map_err(|e| AppError::msg(format!("could not write identity: {e}")))?;
+            eprintln!("generated post-quantum identity at {}", path.display());
+            Ok((public, true))
+        }
+    }
+}
+
+/// `envstow keygen` — make sure your identity holds a post-quantum key (adding one beside a
+/// legacy key if needed). Touches no store: this is the step each teammate does before a team
+/// runs `envstow migrate`.
+fn cmd_keygen(args: &[String]) -> Cmd {
+    if !args.is_empty() {
+        return Err(AppError::usage("usage: envstow keygen"));
+    }
+    let (public, created) = ensure_pq_identity()?;
+    if !created {
+        eprintln!(
+            "you already have a post-quantum key ({}).",
+            crypto::abbreviate_key(&public)
+        );
+    }
+    eprintln!(
+        "share it with:  envstow pubkey --clipboard\n\
+         an existing recipient adds it with:  envstow add-recipient <key> <your-name>"
+    );
     Ok(())
 }
 
@@ -561,36 +712,23 @@ fn cmd_init(args: &[String]) -> Cmd {
     let skip_skill = args.iter().any(|a| a == "--no-skill");
     let (sel, _rest) = cli::resolve_store(args)?;
 
-    // 1. Identity: reuse an existing one, else generate and write it.
-    let public = match layout::read_identity_secret() {
-        Ok(secret) => match crypto::public_from_secret(&secret) {
-            Ok(p) => {
-                eprintln!(
-                    "using existing identity at {}",
-                    layout::identity_path().display()
-                );
-                p
-            }
-            Err(e) => {
-                return Err(AppError::msg(format!(
-                    "existing identity is unreadable: {e}"
-                )));
-            }
-        },
-        Err(_) => {
-            let (public, mut secret) = crypto::generate_keypair();
-            match layout::write_new_identity(&secret) {
-                Ok(path) => eprintln!("generated identity at {}", path.display()),
-                Err(e) => {
-                    secret.zeroize();
-                    return Err(AppError::msg(format!("could not write identity: {e}")));
-                }
-            }
-            secret.zeroize();
-            public
-        }
-    };
-    eprintln!("   your public key: {public}");
+    // 1. Identity: make sure it holds a post-quantum key (new file, or a PQ key added beside a
+    //    legacy one). Every key in it, so step 2 can tell whether we're already listed.
+    let (public, created) = ensure_pq_identity()?;
+    if !created {
+        eprintln!(
+            "using existing identity at {}",
+            layout::identity_path().display()
+        );
+    }
+    let ours: Vec<String> = store::load_identities()?
+        .iter()
+        .map(crypto::AgeIdentity::public)
+        .collect();
+    eprintln!(
+        "   your public key: {}   (full key: envstow pubkey)",
+        crypto::abbreviate_key(&public)
+    );
 
     // 2. Decide where the store itself lives, and create that directory.
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
@@ -640,19 +778,37 @@ fn cmd_init(args: &[String]) -> Cmd {
     } else {
         Vec::new()
     };
-    let joining_existing = !recipients.is_empty() && !recipients.iter().any(|r| r.key == public);
-    if recipients.iter().any(|r| r.key == public) {
+    // Listed under ANY of our keys counts: an existing member whose legacy key is listed must
+    // not be re-added (and mislabelled as a newcomer) just because init gave them a PQ key.
+    let listed = recipients.iter().find(|r| ours.contains(&r.key));
+    let joining_existing = !recipients.is_empty() && listed.is_none();
+    if let Some(r) = listed {
         eprintln!("already a recipient in {}", recipients_path.display());
+        if crypto::recipient_kind(&r.key) == Some(crypto::KeyKind::Legacy) {
+            eprintln!(
+                "   (listed with your legacy key. To move this store to post-quantum keys, see\n\
+                 \x20   `envstow migrate`.)"
+            );
+        }
     } else {
         if joining_existing {
             // A store already exists, encrypted to OTHER people. We add ourselves to the
             // recipients list, but the on-disk store can't be re-keyed to include us until
-            // an EXISTING recipient runs `envstow reencrypt`. Adding our key alone does not
-            // grant us decryption — say so plainly rather than leaving a broken state.
+            // an EXISTING recipient re-encrypts. Adding our key alone does not grant us
+            // decryption — say so plainly rather than leaving a broken state. A store still on
+            // legacy keys can't take our PQ key at all until it migrates.
+            let still_legacy = recipients
+                .iter()
+                .any(|r| crypto::recipient_kind(&r.key) == Some(crypto::KeyKind::Legacy));
+            let fix = if still_legacy {
+                "`envstow migrate` (this store still uses legacy keys)"
+            } else {
+                "`envstow reencrypt`"
+            };
             eprintln!(
                 "⚠️  {} already lists {} other recipient(s). Adding your key here does NOT let\n\
                  \x20   you decrypt the existing store — ask an existing recipient to run\n\
-                 \x20   `envstow reencrypt` after pulling your key.",
+                 \x20   {fix} after pulling your key.",
                 recipients_path.display(),
                 recipients.len()
             );
@@ -802,11 +958,15 @@ fn cmd_add_recipient(args: &[String]) -> Cmd {
             "usage: envstow add-recipient <age1...> [label]",
         ));
     };
-    if crypto::parse_recipient(key).is_err() {
-        return Err(AppError::msg(format!(
-            "'{key}' is not a valid age public key (expected age1...)."
-        )));
-    }
+    let kind = match crypto::parse_recipient(key) {
+        Ok(r) => r.kind(),
+        Err(_) => {
+            return Err(AppError::msg(format!(
+                "'{}' is not a valid age public key (expected age1pq1... or age1...).",
+                crypto::abbreviate_key(key)
+            )));
+        }
+    };
     let label = args.get(1).cloned();
 
     let (root, _source) = layout::resolve_root(&sel)?;
@@ -814,8 +974,27 @@ fn cmd_add_recipient(args: &[String]) -> Cmd {
     let mut recipients = layout::read_recipients(&paths.recipients).unwrap_or_default();
     if recipients.iter().any(|r| &r.key == key) {
         // Already present is not an error — nothing to do.
-        eprintln!("envstow: {key} is already a recipient.");
+        eprintln!(
+            "envstow: {} is already a recipient.",
+            crypto::abbreviate_key(key)
+        );
         return Ok(());
+    }
+    // A store that is fully post-quantum must not take a legacy key: age can't mix the kinds, so
+    // the store would fall back to legacy-only and lock out every PQ-only member. The newcomer
+    // upgrading is the fix, not everyone else downgrading.
+    let store_is_pq = !recipients.is_empty()
+        && recipients
+            .iter()
+            .all(|r| crypto::recipient_kind(&r.key) == Some(crypto::KeyKind::Pq));
+    if kind == crypto::KeyKind::Legacy && store_is_pq {
+        return Err(AppError::msg(
+            "that is a legacy (non-post-quantum) key, and this store uses post-quantum keys.\n\
+             \x20 Adding it would drop the store back to legacy encryption. Ask them to update \
+             envstow\n\
+             \x20 (`envstow upgrade`), run `envstow keygen`, and send you `envstow pubkey` \
+             instead.",
+        ));
     }
     recipients.push(Recipient {
         key: key.clone(),
@@ -844,14 +1023,19 @@ fn cmd_remove_recipient(args: &[String]) -> Cmd {
 
     let matches: Vec<&Recipient> = recipients
         .iter()
-        .filter(|r| &r.key == target || r.label.as_deref() == Some(target.as_str()))
+        .filter(|r| recipient_matches(r, target))
         .collect();
     if matches.is_empty() {
-        return Err(AppError::msg(format!("no recipient matching '{target}'.")));
+        return Err(AppError::msg(format!(
+            "no recipient matching '{}'.",
+            crypto::abbreviate_key(target)
+        )));
     }
     if matches.len() > 1 {
         return Err(AppError::msg(format!(
-            "'{target}' matches {} recipients — pass the exact age key.",
+            "'{}' matches {} recipients — pass a longer key prefix, or the key as \
+             `envstow list-recipients` shows it.",
+            crypto::abbreviate_key(target),
             matches.len()
         )));
     }
@@ -874,6 +1058,27 @@ fn cmd_remove_recipient(args: &[String]) -> Cmd {
          every profile — at the source to truly revoke access."
     );
     Ok(())
+}
+
+/// Whether `target` (from the command line) names recipient `r`. Accepts:
+///   * the exact key, or its label;
+///   * a key prefix of at least [`MIN_KEY_PREFIX`] characters — nobody types a ~1,960-character
+///     PQ key, and a prefix that long can't plausibly collide by accident;
+///   * the abbreviated `head…tail` form `list-recipients` prints, so it can be pasted back.
+fn recipient_matches(r: &Recipient, target: &str) -> bool {
+    const MIN_KEY_PREFIX: usize = 16;
+    if r.key == target || r.label.as_deref() == Some(target) {
+        return true;
+    }
+    if !target.starts_with("age1") {
+        return false;
+    }
+    match target.split_once('…') {
+        Some((head, tail)) => {
+            head.len() >= MIN_KEY_PREFIX && r.key.starts_with(head) && r.key.ends_with(tail)
+        }
+        None => target.len() >= MIN_KEY_PREFIX && r.key.starts_with(target),
+    }
 }
 
 /// `envstow list-recipients` — print the store's recipients (public keys + labels, never secret
@@ -903,20 +1108,30 @@ fn cmd_list_recipients(args: &[String]) -> Cmd {
 
     // Your identity is optional here: listing public keys needs no key, and someone who hasn't
     // run `init` yet may reasonably want to see who's on the store.
-    let identity = layout::read_identity_secret().ok().and_then(|s| {
-        let public = crypto::public_from_secret(&s).ok()?;
-        let identity = crypto::parse_identity(&s).ok()?;
-        Some((public, identity))
-    });
-    let me = identity.as_ref().map(|(public, _)| public.as_str());
+    let identities = store::load_identities().unwrap_or_default();
+    let ours: Vec<String> = identities.iter().map(crypto::AgeIdentity::public).collect();
 
+    // On a terminal, PQ keys (~1,960 chars) are abbreviated and tagged with their kind so the
+    // list stays readable; the abbreviated form is accepted back by `remove-recipient`. Piped,
+    // the line keeps its pre-0.3 shape — full key, then label — so scripts get a usable key.
+    let for_humans = io::stdout().is_terminal();
+    let width = recipients
+        .iter()
+        .map(|r| crypto::abbreviate_key(&r.key).chars().count())
+        .max()
+        .unwrap_or(0);
     eprintln!("recipients ({}):", paths.recipients.display());
     for r in &recipients {
-        let mut line = r.key.clone();
+        let mut line = if for_humans {
+            let kind = crypto::recipient_kind(&r.key).map_or("?", crypto::KeyKind::tag);
+            format!("{:<width$} [{kind}]", crypto::abbreviate_key(&r.key))
+        } else {
+            r.key.clone()
+        };
         if let Some(label) = &r.label {
             line.push_str(&format!("  {label}"));
         }
-        if Some(r.key.as_str()) == me {
+        if ours.contains(&r.key) {
             line.push_str("  (you)");
         }
         println!("{line}");
@@ -924,7 +1139,27 @@ fn cmd_list_recipients(args: &[String]) -> Cmd {
     if recipients.is_empty() {
         eprintln!("   (none)");
     }
-    let listed_me = me.is_some_and(|me| recipients.iter().any(|r| r.key == me));
+    let listed_me = recipients.iter().any(|r| ours.contains(&r.key));
+
+    // What the store files SHOULD be encrypted to. With both kinds listed, only the legacy keys
+    // are used until `migrate` (see store::encryption_recipients).
+    let n_pq = recipients
+        .iter()
+        .filter(|r| crypto::recipient_kind(&r.key) == Some(crypto::KeyKind::Pq))
+        .count();
+    let n_legacy = recipients.len() - n_pq;
+    let expected = if n_legacy > 0 { n_legacy } else { n_pq };
+    if n_legacy > 0 && n_pq > 0 {
+        eprintln!(
+            "\n⚠️  {n_legacy} legacy and {n_pq} post-quantum key(s). The store stays on the legacy \
+             keys until\n\
+             \x20  `envstow migrate` — the PQ keys aren't used yet."
+        );
+    } else if n_legacy > 0 {
+        eprintln!(
+            "\n⚠️  every key is legacy (non-post-quantum). See `envstow migrate` to move this store."
+        );
+    }
 
     let profiles = layout::list_profiles(&root);
     if profiles.is_empty() {
@@ -946,28 +1181,39 @@ fn cmd_list_recipients(args: &[String]) -> Cmd {
                 continue;
             }
         };
-        let Some(count) = crypto::count_x25519_stanzas(&ct) else {
+        let Some(stanzas) = crypto::count_stanzas(&ct) else {
             eprintln!("{profile}: not a valid age file");
             continue;
         };
-        let decryptable = identity
-            .as_ref()
-            .map(|(_, id)| crypto::is_recipient_of(&ct, id));
-        if count != recipients.len() {
+        let count = stanzas.total();
+        let kind = if stanzas.pq > 0 {
+            "post-quantum"
+        } else {
+            "legacy"
+        };
+        // Only meaningful when one of our keys is among those actually used for encryption: a PQ
+        // key listed beside legacy ones isn't expected to open the store yet.
+        let used_me = recipients.iter().any(|r| {
+            ours.contains(&r.key)
+                && (n_legacy == 0
+                    || crypto::recipient_kind(&r.key) == Some(crypto::KeyKind::Legacy))
+        });
+        let decryptable =
+            (!identities.is_empty()).then(|| crypto::is_recipient_of(&ct, &identities));
+        if count != expected {
             stale = true;
             eprintln!(
-                "{profile}: encrypted to {count} key(s), but recipients lists {} — \
-                 an existing recipient must run `{reencrypt}`",
-                recipients.len()
+                "{profile}: encrypted to {count} {kind} key(s), but recipients calls for \
+                 {expected} — an existing recipient must run `{reencrypt}`"
             );
-        } else if listed_me && decryptable == Some(false) {
+        } else if listed_me && used_me && decryptable == Some(false) {
             stale = true;
             eprintln!(
-                "{profile}: encrypted to {count} key(s), but not yours although you're listed — \
-                 an existing recipient must run `{reencrypt}`"
+                "{profile}: encrypted to {count} {kind} key(s), but not yours although you're \
+                 listed — an existing recipient must run `{reencrypt}`"
             );
         } else {
-            eprintln!("{profile}: encrypted to {count} key(s) ✓");
+            eprintln!("{profile}: encrypted to {count} {kind} key(s) ✓");
         }
     }
     if !stale {
@@ -984,6 +1230,120 @@ fn cmd_reencrypt(args: &[String]) -> Cmd {
         return Err(AppError::msg("recipients file has no keys."));
     }
     reencrypt_store(&paths.store, &recipients)
+}
+
+/// `envstow migrate [--force]` — move the store to post-quantum keys: drop every legacy key from
+/// `recipients` and re-encrypt EVERY profile to the PQ keys that remain.
+///
+/// Run by one existing recipient once the others have added their PQ keys (`envstow keygen`,
+/// then `add-recipient`). Before changing anything it checks that nobody is about to be dropped:
+/// each legacy key must have a PQ key under the same label. Unlabelled legacy keys, labels with
+/// no PQ key, and labels used more than once (every `init` labels its own key `me`) can't be
+/// matched to a person, so they block the migration unless `--force` says dropping them is
+/// intended. It also refuses if YOUR PQ key isn't listed — you'd lock yourself out.
+fn cmd_migrate(args: &[String]) -> Cmd {
+    let (sel, _profile, rest) = resolve_target(args)?;
+    let force = match rest.as_slice() {
+        [] => false,
+        [a] if a == "--force" => true,
+        _ => return Err(AppError::usage("usage: envstow migrate [--force]")),
+    };
+    let (root, _source) = layout::resolve_root(&sel)?;
+    let paths = layout::locate_in(&sel, layout::DEFAULT_PROFILE)?;
+    let recipients = layout::read_recipients(&paths.recipients).unwrap_or_default();
+    let is_pq = |r: &Recipient| crypto::recipient_kind(&r.key) == Some(crypto::KeyKind::Pq);
+    let (pq, legacy): (Vec<Recipient>, Vec<Recipient>) =
+        recipients.iter().cloned().partition(|r| is_pq(r));
+
+    if pq.is_empty() {
+        return Err(AppError::msg(
+            "no recipient has a post-quantum key yet, so there is nothing to migrate to.\n\
+             \x20 Each recipient: update envstow (`envstow upgrade`), run `envstow keygen`, and \
+             have their\n\
+             \x20 key added: `envstow add-recipient <their pubkey> <their-name>`. Then run \
+             `envstow migrate`.",
+        ));
+    }
+    let ours: Vec<String> = store::load_identities()?
+        .iter()
+        .map(crypto::AgeIdentity::public)
+        .collect();
+    if !pq.iter().any(|r| ours.contains(&r.key)) {
+        return Err(AppError::msg(
+            "your own post-quantum key isn't in recipients, so migrating would lock you out.\n\
+             \x20 Add it first:  envstow keygen && envstow add-recipient \"$(envstow pubkey)\" \
+             <your-name>",
+        ));
+    }
+
+    // Already migrated? Then only the store files might lag behind (a hand-edited recipients
+    // file); re-encrypting every profile to the PQ set fixes that.
+    let profiles = layout::list_profiles(&root);
+    let files_pq = profiles.iter().all(|p| {
+        let store = root.join(format!("{p}.enc"));
+        layout::StoreVersion::read(&store)
+            .and_then(|v| v.split_ciphertext(&store))
+            .is_ok_and(|ct| crypto::is_post_quantum(&ct))
+    });
+    if legacy.is_empty() && files_pq {
+        eprintln!("this store already uses post-quantum keys only — nothing to do.");
+        return Ok(());
+    }
+
+    // Match each legacy key to a person by label. A label is usable only if it appears on
+    // exactly one legacy line and exactly one PQ line.
+    let count_label =
+        |set: &[Recipient], l: &str| set.iter().filter(|r| r.label.as_deref() == Some(l)).count();
+    let mut dropped = Vec::new();
+    for r in &legacy {
+        let who = r.label.as_deref().unwrap_or("(no label)");
+        let paired = r
+            .label
+            .as_deref()
+            .is_some_and(|l| count_label(&legacy, l) == 1 && count_label(&pq, l) == 1);
+        if paired {
+            eprintln!("  {who}: legacy key → post-quantum key ✓");
+        } else {
+            eprintln!(
+                "  {who}: legacy key {} has no matching post-quantum key",
+                crypto::abbreviate_key(&r.key)
+            );
+            dropped.push(r);
+        }
+    }
+    if !dropped.is_empty() && !force {
+        return Err(AppError::msg(format!(
+            "{} legacy key(s) can't be matched to a post-quantum key (by label), so migrating \
+             would\n\
+             \x20 drop those people. Nothing was changed. Either add their PQ keys with the SAME \
+             label\n\
+             \x20 (`envstow add-recipient <key> <label>`), or re-run with `--force` to drop them.",
+            dropped.len()
+        )));
+    }
+
+    change_recipients(&root, &paths.recipients, &pq)?;
+    eprintln!(
+        "migrated to post-quantum keys: {} recipient(s); {} legacy key(s) removed.",
+        pq.len(),
+        legacy.len()
+    );
+    if !dropped.is_empty() {
+        eprintln!(
+            "   {} of them had no PQ key and can no longer read new versions of the store.",
+            dropped.len()
+        );
+    }
+    eprintln!(
+        "\n⚠️  Old versions of the store are still encrypted to the legacy keys — in every git \
+         commit\n\
+         and every copy anyone kept. Re-encrypting protects the future, not the past. For any \
+         secret\n\
+         that must stay safe from a future quantum computer, rotate it at its source.\n\
+         Keep your legacy key in your identity file: it is the only key that opens those old \
+         versions."
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,7 +1490,8 @@ fn print_help() {
          \x20 envstow set <NAME> [--clipboard] Read a value from stdin (or clipboard) and store it.\n\
          \x20 envstow delete <NAME>            Remove one secret and re-encrypt (then rotate).\n\
          \x20 envstow list                     List secret NAMES (never values).\n\
-         \x20 envstow pubkey                   Print your age PUBLIC key (share it to be added).\n\
+         \x20 envstow pubkey [--clipboard]     Print (or copy) your age PUBLIC key, to share it.\n\
+         \x20 envstow keygen                   Add a post-quantum key to your identity (keeps old keys).\n\
          \x20 envstow unlock                   Interactive subshell with every secret set; `exit` locks.\n\
          \x20 envstow run [--only A,B] -- <c>  Run one command with all — or only the named — secrets.\n\
          \x20 envstow env [--off]              Load (or --off: unset) secrets in THIS shell: eval \"$(envstow env)\".\n\
@@ -1143,6 +1504,7 @@ fn print_help() {
          \x20 envstow remove-recipient <k|nm>  Remove a collaborator; re-encrypt every profile (then rotate).\n\
          \x20 envstow list-recipients          List collaborators; flag profiles not re-encrypted to them.\n\
          \x20 envstow reencrypt                Re-encrypt the store to the current recipients.\n\
+         \x20 envstow migrate [--force]        Move the store to post-quantum keys; drop legacy ones.\n\
          \x20 envstow profile [create <name>]  Show the current profile, or create a new one.\n\
          \x20 envstow profiles                 List available profiles.\n\
          \x20 envstow upgrade [--check|--yes]  Upgrade envstow to the latest release.\n\

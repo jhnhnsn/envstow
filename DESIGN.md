@@ -31,8 +31,22 @@ value must be resolved *per command*, in the same process tree as its use.
 
 ## Crypto & format
 
-- **age** (X25519 + ChaCha20-Poly1305) via the mature `age` Rust crate — compiled into the
-  binary. **Multi-recipient**: encrypted to each collaborator's age public key.
+- **age** via the mature `age` Rust crate — compiled into the binary. **Multi-recipient**:
+  encrypted to each collaborator's age public key. Keys are **post-quantum** from 0.3.0
+  (`mlkem768x25519`: hybrid ML-KEM-768 + X25519, safe unless both halves break); the payload is
+  ChaCha20-Poly1305 either way.
+- **Why PQ matters for this design:** a committed store is ciphertext kept forever by every
+  clone, the textbook "harvest now, decrypt later" target. Legacy X25519 keys (≤ 0.2.x) are still
+  read, never generated.
+- **No mixed stores.** age refuses to encrypt one file to PQ and legacy recipients (the legacy
+  stanza would undo the PQ protection). While a `recipients` file holds both kinds, envstow keeps
+  encrypting to the legacy keys only — nobody is locked out mid-transition — and `envstow
+  migrate` makes the switch once each legacy key has a PQ key under the same label.
+- **Several keys per identity file.** `identity.txt` can hold a PQ key beside the legacy one;
+  decryption tries all of them. The legacy key must stay: it is the only key that opens old
+  commits.
+- **Format 3 = PQ store.** The `envstow-format` header is 3 for a PQ store, 2 for a legacy one,
+  so an older envstow says "update" instead of the misleading "No matching keys found".
 - **No external CLIs at runtime** (no `sops`, no `age` binary, no `rops`). Self-contained.
 - **File:** `<store root>/default.enc` (default profile) — an age-encrypted blob whose plaintext
   is dotenv (`KEY=value` lines). Committed to git for a local store; see
@@ -177,7 +191,7 @@ unlocked session. Prints **names only**. Exit = lock.
   a removal that skipped a profile would leave the key able to read it. Removal prints the
   rotation reminder (removing a key only blocks future commits; rotate to truly revoke).
 - `envstow list-recipients` — print the recipients (public keys only; safe under an agent), then
-  check each profile against them. The age header can't name its X25519 recipients (a stanza
+  check each profile against them. The age header can't name its recipients (a stanza
   holds an ephemeral share, not the key), only count them, so drift from the `recipients` file
   is detected by count, plus whether *your* key can actually unwrap. A swap of someone else's key
   keeps the count equal and goes unnoticed — the output says it's a count check.

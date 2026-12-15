@@ -151,6 +151,11 @@ rotate it at its source too. Deletion is per-profile — a name in `dev` and `pr
   run `envstow init` in a repo that already has a store elsewhere.
 - **`decryption failed: No matching keys found`** — the current identity isn't a recipient of
   this store. The human needs to be added (see Onboarding) and the store re-encrypted.
+- **`your post-quantum key is listed ... but this store still uses legacy keys`** — the store
+  predates 0.3.0 and hasn't been migrated. An existing member runs `envstow migrate` (see
+  "Post-quantum migration"). Don't try to work around it.
+- **`⚠️ ... legacy (non-post-quantum) keys`** on a write — a warning, not an error; the write
+  succeeded. Mention it to the human once; the fix is the migration below.
 - **`this store uses format N, but your envstow only understands format M`** — a teammate wrote
   the store with a newer envstow. Tell the human to update; the message links the repo. Don't try
   to work around it — the store is fine, the binary is old.
@@ -165,12 +170,13 @@ rotate it at its source too. Deletion is per-profile — a name in `dev` and `pr
 
 Adding a person is a two-sided key exchange. Walk the human through it:
 
-1. **New teammate** (on their machine): `envstow init`, then `envstow pubkey` — this prints
-   their age **public** key (`age1...`). It is safe to share (Slack, email, a PR); it only lets
-   others encrypt *to* them, never decrypt. Their **private** key never leaves their machine.
+1. **New teammate** (on their machine): `envstow init`, then `envstow pubkey --clipboard` — this
+   copies their age **public** key (`age1pq1...`, ~1,960 characters). It is safe to share (Slack,
+   email, a PR); it only lets others encrypt *to* them, never decrypt. Their **private** key never
+   leaves their machine.
 2. **An existing member** adds them and re-encrypts:
    ```bash
-   envstow add-recipient age1theirkey... alice
+   envstow add-recipient "age1pq1theirkey..." alice
    git add .envstow && git commit -m "Add alice" && git push
    ```
 3. The new teammate pulls; they can now decrypt with their own key.
@@ -180,6 +186,21 @@ profile that wasn't re-encrypted to the current list, with the exact `reencrypt`
 
 Prefer having the teammate add their own key line via a **pull request** — the key is in the
 diff, tied to their identity, and recorded in history.
+
+## Post-quantum migration
+
+Stores made before envstow 0.3.0 use legacy X25519 keys. To move one to post-quantum keys:
+
+1. **Everyone** (after `envstow upgrade`): `envstow keygen` — adds a PQ key to their identity and
+   keeps the old one — then sends `envstow pubkey` to an existing member.
+2. **An existing member** adds each PQ key under the person's existing label
+   (`envstow add-recipient "age1pq1..." alice`), and their own.
+3. **That member** runs `envstow migrate`, then commits `.envstow/`.
+
+Until step 3 the store stays on the legacy keys (age can't mix the kinds). `migrate` refuses,
+changing nothing, if anyone would lose access; `--force` drops them — only with the human's
+explicit say-so. Old commits stay readable by the legacy keys, so remind the human to rotate any
+secret that must stay safe long-term.
 
 ## Removing a teammate
 

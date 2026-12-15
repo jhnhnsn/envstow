@@ -1112,7 +1112,7 @@ fn store_carries_a_format_header() {
     let bytes = std::fs::read(repo.store()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
     assert!(
-        text.starts_with("envstow-format: 2\n"),
+        text.starts_with("envstow-format: 3\n"),
         "store should lead with the format header, got {:?}...",
         text.chars().take(30).collect::<String>()
     );
@@ -1162,8 +1162,8 @@ fn headerless_store_still_reads() {
     assert_eq!(repo.run(&["set", "NEW"], "another").code, 0);
     assert!(
         String::from_utf8_lossy(&std::fs::read(repo.store()).unwrap())
-            .starts_with("envstow-format: 2\n"),
-        "a write should upgrade a format-1 store to a headered format-2 one"
+            .starts_with("envstow-format: 3\n"),
+        "a write should upgrade a format-1 store to a headered one (format 3: a new store is post-quantum)"
     );
 }
 
@@ -1599,12 +1599,14 @@ fn list_recipients_shows_keys_labels_and_you() {
     assert!(lines.iter().any(|l| *l == format!("{collab_pub}  alice")));
     // add-recipient re-encrypts every profile, not just the current one.
     assert!(
-        out.stderr.contains("default: encrypted to 2 key(s) ✓"),
+        out.stderr
+            .contains("default: encrypted to 2 post-quantum key(s) ✓"),
         "{}",
         out.stderr
     );
     assert!(
-        out.stderr.contains("prod: encrypted to 2 key(s) ✓"),
+        out.stderr
+            .contains("prod: encrypted to 2 post-quantum key(s) ✓"),
         "{}",
         out.stderr
     );
@@ -1630,7 +1632,7 @@ fn list_recipients_flags_a_hand_added_key() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert!(
         out.stderr
-            .contains("default: encrypted to 1 key(s), but recipients lists 2")
+            .contains("default: encrypted to 1 post-quantum key(s), but recipients calls for 2")
             && out.stderr.contains("`envstow reencrypt`"),
         "{}",
         out.stderr
@@ -1660,7 +1662,9 @@ fn list_recipients_catches_a_swap_of_your_own_key() {
 
     let as_owner = owner.run(&["list-recipients"], "");
     assert!(
-        as_owner.stderr.contains("default: encrypted to 2 key(s) ✓"),
+        as_owner
+            .stderr
+            .contains("default: encrypted to 2 post-quantum key(s) ✓"),
         "{}",
         as_owner.stderr
     );
@@ -1703,7 +1707,8 @@ fn list_recipients_works_without_an_identity() {
     );
     assert!(!out.stdout.contains("(you)"));
     assert!(
-        out.stderr.contains("default: encrypted to 1 key(s) ✓"),
+        out.stderr
+            .contains("default: encrypted to 1 post-quantum key(s) ✓"),
         "{}",
         out.stderr
     );
@@ -2340,4 +2345,326 @@ fn concurrent_writers_leave_the_store_consistent() {
         assert_eq!(repo.run(&["set", "RACER"], "v2").code, 0, "retry must work");
         assert!(repo.run(&["list"], "").stdout.contains("RACER"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// post-quantum keys and migration (0.3.0)
+// ---------------------------------------------------------------------------
+
+/// A legacy X25519 keypair, as envstow ≤ 0.2.x generated. `(public, secret)`.
+#[allow(deprecated)]
+fn legacy_keypair() -> (String, String) {
+    use age::secrecy::ExposeSecret;
+    let id = age::x25519::Identity::generate();
+    (
+        id.to_public().to_string(),
+        id.to_string().expose_secret().to_string(),
+    )
+}
+
+/// Give `repo` an identity file holding only a legacy key. Returns the public key.
+fn legacy_identity(repo: &Repo) -> String {
+    let (public, secret) = legacy_keypair();
+    std::fs::write(
+        &repo.identity,
+        format!("# envstow age identity\n{secret}\n"),
+    )
+    .unwrap();
+    public
+}
+
+/// Turn `repo` into a store exactly as envstow ≤ 0.2.x left it: a legacy identity, a recipients
+/// file listing that key as `me`, and a format-2 store holding OLD=legacyvalue. Returns the
+/// legacy public key.
+#[allow(deprecated)]
+fn legacy_store(repo: &Repo) -> String {
+    let public = legacy_identity(repo);
+    std::fs::create_dir_all(repo.entry()).unwrap();
+    std::fs::write(repo.recipients(), format!("{public}  # me\n")).unwrap();
+    let recipient: age::x25519::Recipient = public.parse().unwrap();
+    let ct = age::encrypt(&recipient, b"OLD=legacyvalue\n").unwrap();
+    let mut bytes = b"envstow-format: 2\n".to_vec();
+    bytes.extend_from_slice(&ct);
+    std::fs::write(repo.store(), bytes).unwrap();
+    public
+}
+
+fn store_header(repo: &Repo) -> String {
+    let bytes = std::fs::read(repo.store()).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines().next().unwrap_or_default().to_string()
+}
+
+fn store_has_stanza(repo: &Repo, tag: &str) -> bool {
+    let bytes = std::fs::read(repo.store()).unwrap();
+    String::from_utf8_lossy(&bytes).contains(&format!("\n-> {tag} "))
+}
+
+/// Whether `who` can read OLD=legacyvalue from `repo`'s store.
+fn reads_old(repo: &Repo, who: &Repo) -> bool {
+    run_as(
+        repo,
+        who,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "test \"$OLD\" = legacyvalue && echo OK",
+        ],
+    )
+    .stdout
+    .contains("OK")
+}
+
+fn pubkey(repo: &Repo) -> String {
+    repo.run(&["pubkey"], "").stdout.trim().to_string()
+}
+
+#[test]
+fn new_keys_are_post_quantum() {
+    let repo = Repo::new("pq-init");
+    assert_eq!(repo.run(&["init"], "").code, 0);
+    assert!(repo.public_key().starts_with("age1pq1"));
+    let id = std::fs::read_to_string(&repo.identity).unwrap();
+    assert!(id.contains("AGE-SECRET-KEY-PQ-1"));
+    assert!(store_has_stanza(&repo, "mlkem768x25519"));
+    assert!(!store_has_stanza(&repo, "X25519"));
+    assert_eq!(store_header(&repo), "envstow-format: 3");
+    assert_eq!(pubkey(&repo), repo.public_key());
+}
+
+#[test]
+fn a_legacy_store_keeps_working_and_stays_legacy_until_migrated() {
+    let repo = Repo::new("pq-legacy");
+    legacy_store(&repo);
+    assert!(
+        reads_old(&repo, &repo),
+        "an unmigrated store must still read"
+    );
+
+    let set = repo.run(&["set", "NEW"], "v");
+    assert_eq!(set.code, 0, "{}", set.stderr);
+    assert!(set.stderr.contains("legacy"), "warns: {}", set.stderr);
+    // Still legacy: a write must not silently change who can read the store.
+    assert_eq!(store_header(&repo), "envstow-format: 2");
+    assert!(store_has_stanza(&repo, "X25519"));
+}
+
+#[test]
+fn keygen_adds_a_pq_key_and_keeps_the_legacy_one() {
+    let repo = Repo::new("pq-keygen");
+    let legacy = legacy_store(&repo);
+    let out = repo.run(&["keygen"], "");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let id = std::fs::read_to_string(&repo.identity).unwrap();
+    assert!(id.contains("AGE-SECRET-KEY-1"), "legacy key kept");
+    assert!(id.contains("AGE-SECRET-KEY-PQ-1"), "PQ key added");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&repo.identity)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "identity stays owner-only");
+    }
+    let pk = pubkey(&repo);
+    assert!(pk.starts_with("age1pq1") && pk != legacy);
+    assert!(
+        reads_old(&repo, &repo),
+        "the legacy key still opens the old store"
+    );
+
+    // Running it again changes nothing.
+    let again = repo.run(&["keygen"], "");
+    assert!(again.stderr.contains("already have a post-quantum key"));
+    assert_eq!(std::fs::read_to_string(&repo.identity).unwrap(), id);
+}
+
+#[test]
+fn init_on_a_legacy_identity_adds_a_pq_key_without_relabelling_you() {
+    let repo = Repo::new("pq-reinit");
+    legacy_store(&repo);
+    let out = repo.run(&["init", "--no-skill"], "");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stderr.contains("already a recipient"), "{}", out.stderr);
+    assert!(out.stderr.contains("envstow migrate"), "{}", out.stderr);
+    let recips = std::fs::read_to_string(repo.recipients()).unwrap();
+    assert_eq!(recips.lines().filter(|l| l.starts_with("age1")).count(), 1);
+}
+
+#[test]
+fn a_team_migrates_to_post_quantum_keys() {
+    let owner = Repo::new("pq-mig-owner");
+    let bob = Repo::new("pq-mig-bob");
+    legacy_store(&owner);
+    let bob_legacy = legacy_identity(&bob);
+    assert_eq!(
+        owner.run(&["add-recipient", &bob_legacy, "bob"], "").code,
+        0
+    );
+    assert!(reads_old(&owner, &bob));
+
+    // Each person adds a PQ key; the owner lists both under the same labels as before.
+    assert_eq!(owner.run(&["keygen"], "").code, 0);
+    assert_eq!(bob.run(&["keygen"], "").code, 0);
+    let add = owner.run(&["add-recipient", &pubkey(&owner), "me"], "");
+    assert_eq!(add.code, 0, "{}", add.stderr);
+    assert!(add.stderr.contains("NOT used yet"), "{}", add.stderr);
+    assert_eq!(
+        owner.run(&["add-recipient", &pubkey(&bob), "bob"], "").code,
+        0
+    );
+
+    // Mid-transition the store stays legacy, so nobody loses access.
+    assert_eq!(store_header(&owner), "envstow-format: 2");
+    assert!(reads_old(&owner, &bob));
+    let ls = owner.run(&["list-recipients"], "");
+    assert!(
+        ls.stderr.contains("2 legacy and 2 post-quantum"),
+        "{}",
+        ls.stderr
+    );
+    assert!(
+        ls.stderr
+            .contains("default: encrypted to 2 legacy key(s) ✓"),
+        "{}",
+        ls.stderr
+    );
+
+    let mig = owner.run(&["migrate"], "");
+    assert_eq!(mig.code, 0, "{}", mig.stderr);
+    assert!(
+        mig.stderr.contains("rotate it at its source"),
+        "{}",
+        mig.stderr
+    );
+
+    assert_eq!(store_header(&owner), "envstow-format: 3");
+    assert!(store_has_stanza(&owner, "mlkem768x25519"));
+    assert!(!store_has_stanza(&owner, "X25519"));
+    let recips = std::fs::read_to_string(owner.recipients()).unwrap();
+    assert!(!recips.contains(&bob_legacy), "legacy keys removed");
+    assert!(reads_old(&owner, &bob), "bob reads it with his PQ key");
+
+    // A legacy key alone no longer opens the store.
+    let bob_old_only = Repo::new("pq-mig-bob-old");
+    let legacy_only: Vec<String> = std::fs::read_to_string(&bob.identity)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("AGE-SECRET-KEY-PQ-"))
+        .map(str::to_string)
+        .collect();
+    std::fs::write(&bob_old_only.identity, legacy_only.join("\n")).unwrap();
+    assert!(!reads_old(&owner, &bob_old_only));
+
+    // Done is done.
+    let again = owner.run(&["migrate"], "");
+    assert_eq!(again.code, 0);
+    assert!(again.stderr.contains("nothing to do"), "{}", again.stderr);
+}
+
+#[test]
+fn migrate_refuses_to_drop_someone_without_a_pq_key_unless_forced() {
+    let owner = Repo::new("pq-mig-refuse");
+    let carol = Repo::new("pq-mig-carol");
+    legacy_store(&owner);
+    let carol_legacy = legacy_identity(&carol);
+    assert_eq!(
+        owner
+            .run(&["add-recipient", &carol_legacy, "carol"], "")
+            .code,
+        0
+    );
+    assert_eq!(owner.run(&["keygen"], "").code, 0);
+    assert_eq!(
+        owner
+            .run(&["add-recipient", &pubkey(&owner), "me"], "")
+            .code,
+        0
+    );
+
+    let store_before = std::fs::read(owner.store()).unwrap();
+    let recips_before = std::fs::read(owner.recipients()).unwrap();
+    let mig = owner.run(&["migrate"], "");
+    assert_ne!(mig.code, 0);
+    assert!(mig.stderr.contains("carol"), "{}", mig.stderr);
+    assert!(mig.stderr.contains("Nothing was changed"), "{}", mig.stderr);
+    assert_eq!(std::fs::read(owner.store()).unwrap(), store_before);
+    assert_eq!(std::fs::read(owner.recipients()).unwrap(), recips_before);
+
+    let forced = owner.run(&["migrate", "--force"], "");
+    assert_eq!(forced.code, 0, "{}", forced.stderr);
+    assert!(!reads_old(&owner, &carol), "carol was dropped");
+    assert!(reads_old(&owner, &owner));
+}
+
+#[test]
+fn migrate_refuses_if_your_own_pq_key_is_not_listed() {
+    let owner = Repo::new("pq-mig-self");
+    let dave = Repo::new("pq-mig-dave");
+    legacy_store(&owner);
+    assert_eq!(dave.run(&["keygen"], "").code, 0);
+    assert_eq!(
+        owner
+            .run(&["add-recipient", &pubkey(&dave), "dave"], "")
+            .code,
+        0
+    );
+    let mig = owner.run(&["migrate", "--force"], "");
+    assert_ne!(mig.code, 0);
+    assert!(mig.stderr.contains("lock you out"), "{}", mig.stderr);
+}
+
+#[test]
+fn a_pq_newcomer_on_a_legacy_store_is_told_to_migrate() {
+    let owner = Repo::new("pq-newcomer-owner");
+    let eve = Repo::new("pq-newcomer-eve");
+    legacy_store(&owner);
+    assert_eq!(eve.run(&["keygen"], "").code, 0);
+    assert_eq!(
+        owner.run(&["add-recipient", &pubkey(&eve), "eve"], "").code,
+        0
+    );
+    let out = run_as(&owner, &eve, &["list"]);
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("envstow migrate"), "{}", out.stderr);
+}
+
+#[test]
+fn a_pq_store_refuses_a_legacy_key() {
+    let owner = Repo::new("pq-no-legacy");
+    assert_eq!(owner.run(&["init"], "").code, 0);
+    let (legacy, _) = legacy_keypair();
+    let before = std::fs::read(owner.recipients()).unwrap();
+    let out = owner.run(&["add-recipient", &legacy, "old"], "");
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("envstow keygen"), "{}", out.stderr);
+    assert_eq!(std::fs::read(owner.recipients()).unwrap(), before);
+}
+
+#[test]
+fn remove_recipient_accepts_a_prefix_or_the_abbreviated_key() {
+    let owner = Repo::new("pq-rm-prefix");
+    assert_eq!(owner.run(&["init"], "").code, 0);
+    for tag in ["a", "b"] {
+        let other = Repo::new(&format!("pq-rm-prefix-{tag}"));
+        assert_eq!(other.run(&["keygen"], "").code, 0);
+        let pk = pubkey(&other);
+        assert_eq!(owner.run(&["add-recipient", &pk, tag], "").code, 0);
+        // `a` by prefix, `b` by the head…tail form a terminal listing shows.
+        let target = if tag == "a" {
+            pk[..24].to_string()
+        } else {
+            format!("{}…{}", &pk[..16], &pk[pk.len() - 8..])
+        };
+        let rm = owner.run(&["remove-recipient", &target], "");
+        assert_eq!(rm.code, 0, "{tag}: {}", rm.stderr);
+        assert!(!std::fs::read_to_string(owner.recipients())
+            .unwrap()
+            .contains(&pk));
+    }
+    // A short prefix is not enough.
+    assert_ne!(owner.run(&["remove-recipient", "age1pq1"], "").code, 0);
 }

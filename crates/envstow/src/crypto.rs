@@ -1,4 +1,5 @@
-//! envstow crypto core — age (X25519 + ChaCha20-Poly1305) encrypt/decrypt and dotenv parsing.
+//! envstow crypto core — age encrypt/decrypt (post-quantum ML-KEM-768 + X25519 keys, still
+//! reading legacy X25519 ones; ChaCha20-Poly1305 payload) and dotenv parsing.
 //!
 //! This module owns all cryptography, delegated to the `age` crate (the reference Rust
 //! implementation). envstow does NOT reimplement the age format or shell out to any external
@@ -10,7 +11,6 @@
 //! surfacing values.
 
 use std::io::{Read, Write};
-use std::iter;
 use std::str::FromStr;
 
 /// Errors surfaced by the crypto layer. Messages NEVER include secret values or key material.
@@ -20,6 +20,8 @@ pub enum CryptoError {
     NoRecipients,
     /// A recipient string ("age1...") could not be parsed.
     BadRecipient(String),
+    /// The recipient set mixed post-quantum and legacy keys, which age can't encrypt to.
+    MixedRecipients,
     /// An identity string ("AGE-SECRET-KEY-...") could not be parsed.
     BadIdentity,
     /// Encryption failed inside the age layer.
@@ -34,7 +36,13 @@ impl std::fmt::Display for CryptoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CryptoError::NoRecipients => write!(f, "no recipients to encrypt to"),
-            CryptoError::BadRecipient(s) => write!(f, "invalid age recipient: {s}"),
+            CryptoError::BadRecipient(s) => {
+                write!(f, "invalid age recipient: {}", abbreviate_key(s))
+            }
+            CryptoError::MixedRecipients => write!(
+                f,
+                "can't encrypt to post-quantum and legacy keys in one file (see `envstow migrate`)"
+            ),
             CryptoError::BadIdentity => write!(f, "invalid age identity (secret key)"),
             CryptoError::Encrypt(e) => write!(f, "encryption failed: {e}"),
             CryptoError::Decrypt(e) => write!(f, "decryption failed: {e}"),
@@ -45,44 +53,174 @@ impl std::fmt::Display for CryptoError {
 
 impl std::error::Error for CryptoError {}
 
-/// Generate a fresh X25519 age keypair.
+/// Which kind of age key a recipient, identity or stanza is.
+///
+/// `Pq` is age's hybrid ML-KEM-768 + X25519 type (`age1pq1…` / `AGE-SECRET-KEY-PQ-1…`): it stays
+/// safe unless BOTH halves break. `Legacy` is plain X25519 (`age1…` / `AGE-SECRET-KEY-1…`), which
+/// a future quantum computer can break — and since a committed store's history never goes away,
+/// anything encrypted to it today stays exposed to that future. envstow still reads legacy keys
+/// (old stores, old commits) but only ever generates PQ ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    Pq,
+    Legacy,
+}
+
+impl KeyKind {
+    /// Short tag for listings: `pq` / `legacy`.
+    pub fn tag(self) -> &'static str {
+        match self {
+            KeyKind::Pq => "pq",
+            KeyKind::Legacy => "legacy",
+        }
+    }
+}
+
+const PQ_RECIPIENT_PREFIX: &str = "age1pq1";
+const PQ_IDENTITY_PREFIX: &str = "AGE-SECRET-KEY-PQ-1";
+
+/// Classify a public key string by its prefix, without validating it. `None` if it isn't an age
+/// recipient at all. (`age1pq1…` can't be a legacy key: `1` is outside bech32's data alphabet, so
+/// a legacy key's data part never starts with `pq1`.)
+pub fn recipient_kind(s: &str) -> Option<KeyKind> {
+    let s = s.trim();
+    if s.starts_with(PQ_RECIPIENT_PREFIX) {
+        Some(KeyKind::Pq)
+    } else if s.starts_with("age1") {
+        Some(KeyKind::Legacy)
+    } else {
+        None
+    }
+}
+
+/// Shorten a public key for display. A PQ recipient is ~1,960 characters — unreadable in a
+/// listing or an error message. Legacy keys (62 chars) are shown whole. The full key is always
+/// available from the recipients file or `envstow pubkey`.
+pub fn abbreviate_key(key: &str) -> String {
+    const HEAD: usize = 16;
+    const TAIL: usize = 8;
+    let key = key.trim();
+    if key.len() <= 80 || !key.is_ascii() {
+        return key.to_string();
+    }
+    format!("{}…{}", &key[..HEAD], &key[key.len() - TAIL..])
+}
+
+/// A parsed age recipient (public key) of either kind.
+#[derive(Clone)]
+pub enum AgeRecipient {
+    Pq(age::pq::Recipient),
+    #[allow(deprecated)]
+    Legacy(age::x25519::Recipient),
+}
+
+impl AgeRecipient {
+    pub fn kind(&self) -> KeyKind {
+        match self {
+            AgeRecipient::Pq(_) => KeyKind::Pq,
+            AgeRecipient::Legacy(_) => KeyKind::Legacy,
+        }
+    }
+
+    #[allow(deprecated)]
+    fn boxed(&self) -> Box<dyn age::Recipient + Send> {
+        match self {
+            AgeRecipient::Pq(r) => Box::new(r.clone()),
+            AgeRecipient::Legacy(r) => Box::new(r.clone()),
+        }
+    }
+}
+
+/// A parsed age identity (private key) of either kind.
+pub enum AgeIdentity {
+    Pq(age::pq::Identity),
+    Legacy(age::x25519::Identity),
+}
+
+impl AgeIdentity {
+    pub fn kind(&self) -> KeyKind {
+        match self {
+            AgeIdentity::Pq(_) => KeyKind::Pq,
+            AgeIdentity::Legacy(_) => KeyKind::Legacy,
+        }
+    }
+
+    /// The matching public key, as its canonical `age1…` string.
+    pub fn public(&self) -> String {
+        match self {
+            AgeIdentity::Pq(id) => id.to_public().to_string(),
+            AgeIdentity::Legacy(id) => id.to_public().to_string(),
+        }
+    }
+
+    fn as_dyn(&self) -> &dyn age::Identity {
+        match self {
+            AgeIdentity::Pq(id) => id,
+            AgeIdentity::Legacy(id) => id,
+        }
+    }
+}
+
+/// Generate a fresh post-quantum (hybrid ML-KEM-768 + X25519) age keypair.
 ///
 /// Returns `(public, secret)` as their canonical strings:
-///   * public: `age1...`            (share this — it goes in the recipients list)
-///   * secret: `AGE-SECRET-KEY-...` (keep this private — never commit or print)
+///   * public: `age1pq1...`             (share this — it goes in the recipients list)
+///   * secret: `AGE-SECRET-KEY-PQ-1...` (keep this private — never commit or print)
+///
+/// There is deliberately no legacy counterpart: envstow never creates new X25519 keys.
 pub fn generate_keypair() -> (String, String) {
-    let id = age::x25519::Identity::generate();
+    let id = age::pq::Identity::generate();
     let public = id.to_public().to_string();
     let secret = age::secrecy::ExposeSecret::expose_secret(&id.to_string()).to_string();
     (public, secret)
 }
 
-/// Derive the `age1...` public recipient string from an `AGE-SECRET-KEY-...` secret string.
-pub fn public_from_secret(secret: &str) -> Result<String, CryptoError> {
-    let id =
-        age::x25519::Identity::from_str(secret.trim()).map_err(|_| CryptoError::BadIdentity)?;
-    Ok(id.to_public().to_string())
+/// Parse and validate an `age1...` recipient string of either kind.
+#[allow(deprecated)]
+pub fn parse_recipient(s: &str) -> Result<AgeRecipient, CryptoError> {
+    let t = s.trim();
+    let bad = || CryptoError::BadRecipient(s.to_string());
+    match recipient_kind(t).ok_or_else(bad)? {
+        KeyKind::Pq => age::pq::Recipient::from_str(t)
+            .map(AgeRecipient::Pq)
+            .map_err(|_| bad()),
+        KeyKind::Legacy => age::x25519::Recipient::from_str(t)
+            .map(AgeRecipient::Legacy)
+            .map_err(|_| bad()),
+    }
 }
 
-/// Parse and validate an `age1...` recipient string.
-pub fn parse_recipient(s: &str) -> Result<age::x25519::Recipient, CryptoError> {
-    age::x25519::Recipient::from_str(s.trim()).map_err(|_| CryptoError::BadRecipient(s.to_string()))
+/// Parse an `AGE-SECRET-KEY-...` string (either kind) into an identity for decryption.
+pub fn parse_identity(secret: &str) -> Result<AgeIdentity, CryptoError> {
+    let t = secret.trim();
+    if t.starts_with(PQ_IDENTITY_PREFIX) {
+        age::pq::Identity::from_str(t)
+            .map(AgeIdentity::Pq)
+            .map_err(|_| CryptoError::BadIdentity)
+    } else {
+        age::x25519::Identity::from_str(t)
+            .map(AgeIdentity::Legacy)
+            .map_err(|_| CryptoError::BadIdentity)
+    }
 }
 
 /// Encrypt `plaintext` to every recipient in `recipients`. Any recipient's identity can later
 /// decrypt the result. Returns the age ciphertext (binary format).
-pub fn encrypt(
-    plaintext: &[u8],
-    recipients: &[age::x25519::Recipient],
-) -> Result<Vec<u8>, CryptoError> {
-    if recipients.is_empty() {
+///
+/// All recipients must be the same kind: age refuses to mix PQ and legacy recipients in one file,
+/// since the legacy stanza would undo the PQ protection. Choosing which set to encrypt to is the
+/// caller's job (see `store::encryption_recipients`); this refuses a mix with a plain message
+/// rather than age's label error.
+pub fn encrypt(plaintext: &[u8], recipients: &[AgeRecipient]) -> Result<Vec<u8>, CryptoError> {
+    let Some(first) = recipients.first() else {
         return Err(CryptoError::NoRecipients);
+    };
+    if recipients.iter().any(|r| r.kind() != first.kind()) {
+        return Err(CryptoError::MixedRecipients);
     }
     // age wants an iterator of &dyn Recipient; box + collect so the borrows outlive the call.
-    let boxed: Vec<Box<dyn age::Recipient + Send>> = recipients
-        .iter()
-        .map(|r| Box::new(r.clone()) as Box<dyn age::Recipient + Send>)
-        .collect();
+    let boxed: Vec<Box<dyn age::Recipient + Send>> =
+        recipients.iter().map(AgeRecipient::boxed).collect();
     let encryptor =
         age::Encryptor::with_recipients(boxed.iter().map(|b| b.as_ref() as &dyn age::Recipient))
             .map_err(|e| CryptoError::Encrypt(e.to_string()))?;
@@ -100,15 +238,14 @@ pub fn encrypt(
     Ok(out)
 }
 
-/// Decrypt age `ciphertext` with a single X25519 `identity`. Returns the plaintext bytes.
-pub fn decrypt(
-    ciphertext: &[u8],
-    identity: &age::x25519::Identity,
-) -> Result<Vec<u8>, CryptoError> {
+/// Decrypt age `ciphertext` with whichever of `identities` it was encrypted to. Returns the
+/// plaintext bytes. More than one identity is normal around a PQ migration: the PQ key opens
+/// migrated stores, the legacy key opens unmigrated ones (and every old commit).
+pub fn decrypt(ciphertext: &[u8], identities: &[AgeIdentity]) -> Result<Vec<u8>, CryptoError> {
     let decryptor =
         age::Decryptor::new(ciphertext).map_err(|e| CryptoError::Decrypt(e.to_string()))?;
     let mut reader = decryptor
-        .decrypt(iter::once(identity as &dyn age::Identity))
+        .decrypt(identities.iter().map(AgeIdentity::as_dyn))
         .map_err(|e| CryptoError::Decrypt(e.to_string()))?;
     let mut out = Vec::new();
     reader
@@ -117,49 +254,64 @@ pub fn decrypt(
     Ok(out)
 }
 
-/// Count the X25519 recipient stanzas in an age file's header — how many keys it was encrypted
-/// to. Returns `None` if the header doesn't parse.
+/// How many recipient stanzas of each kind an age file's header holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StanzaCount {
+    pub pq: usize,
+    pub legacy: usize,
+}
+
+impl StanzaCount {
+    pub fn total(&self) -> usize {
+        self.pq + self.legacy
+    }
+}
+
+/// Count the recipient stanzas in an age file's header — how many keys it was encrypted to, and
+/// of which kind. Returns `None` if the header doesn't parse.
 ///
-/// This is a COUNT, not a list: an X25519 stanza carries an ephemeral share, not the recipient's
-/// public key, so the header cannot say WHO can decrypt. Only X25519 stanzas are counted, so any
-/// grease stanzas (random tags age may add) don't inflate it. Reads the header only; no key
-/// material is needed and nothing is decrypted.
-pub fn count_x25519_stanzas(ciphertext: &[u8]) -> Option<usize> {
+/// This is a COUNT, not a list: a stanza carries an ephemeral share, not the recipient's public
+/// key, so the header cannot say WHO can decrypt. Only `X25519` and `mlkem768x25519` stanzas are
+/// counted, so grease stanzas (random tags age may add) don't inflate it. Reads the header only;
+/// no key material is needed and nothing is decrypted.
+pub fn count_stanzas(ciphertext: &[u8]) -> Option<StanzaCount> {
     let mut lines = ciphertext.split(|b| *b == b'\n');
     if lines.next()? != b"age-encryption.org/v1" {
         return None;
     }
-    let mut count = 0;
+    let mut count = StanzaCount::default();
     for line in lines {
         if line.starts_with(b"---") {
             return Some(count);
         }
         if line.starts_with(b"-> X25519 ") {
-            count += 1;
+            count.legacy += 1;
+        } else if line.starts_with(b"-> mlkem768x25519 ") {
+            count.pq += 1;
         }
     }
     None // no MAC line: truncated or not an age file
 }
 
-/// Whether `identity` can unwrap the file key of `ciphertext` — i.e. is one of its recipients.
-/// Stops at the header: the payload is never read, so no plaintext is produced.
-pub fn is_recipient_of(ciphertext: &[u8], identity: &age::x25519::Identity) -> bool {
-    age::Decryptor::new(ciphertext)
-        .and_then(|d| d.decrypt(iter::once(identity as &dyn age::Identity)))
-        .is_ok()
+/// Whether `ciphertext` was encrypted to post-quantum recipients. Header scan only.
+pub fn is_post_quantum(ciphertext: &[u8]) -> bool {
+    count_stanzas(ciphertext).is_some_and(|c| c.pq > 0)
 }
 
-/// Parse an `AGE-SECRET-KEY-...` string into an identity for decryption.
-pub fn parse_identity(secret: &str) -> Result<age::x25519::Identity, CryptoError> {
-    age::x25519::Identity::from_str(secret.trim()).map_err(|_| CryptoError::BadIdentity)
+/// Whether any of `identities` can unwrap the file key of `ciphertext` — i.e. is one of its
+/// recipients. Stops at the header: the payload is never read, so no plaintext is produced.
+pub fn is_recipient_of(ciphertext: &[u8], identities: &[AgeIdentity]) -> bool {
+    age::Decryptor::new(ciphertext)
+        .and_then(|d| d.decrypt(identities.iter().map(AgeIdentity::as_dyn)))
+        .is_ok()
 }
 
 /// Decrypt and interpret the store as UTF-8 dotenv text in one step.
 pub fn decrypt_to_text(
     ciphertext: &[u8],
-    identity: &age::x25519::Identity,
+    identities: &[AgeIdentity],
 ) -> Result<String, CryptoError> {
-    let bytes = decrypt(ciphertext, identity)?;
+    let bytes = decrypt(ciphertext, identities)?;
     String::from_utf8(bytes).map_err(|_| CryptoError::NotUtf8)
 }
 
@@ -233,75 +385,126 @@ pub fn parse_dotenv(s: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A legacy X25519 keypair, for tests that model stores made before 0.3.0. Production code never
+/// creates one.
+#[cfg(test)]
+#[allow(deprecated)]
+pub fn legacy_keypair_for_tests() -> (String, String) {
+    let id = age::x25519::Identity::generate();
+    let public = id.to_public().to_string();
+    let secret = age::secrecy::ExposeSecret::expose_secret(&id.to_string()).to_string();
+    (public, secret)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn recip(p: &str) -> AgeRecipient {
+        parse_recipient(p).unwrap()
+    }
+    fn ids(s: &[&str]) -> Vec<AgeIdentity> {
+        s.iter().map(|s| parse_identity(s).unwrap()).collect()
+    }
+
     // --- age round-trip ---
 
     #[test]
-    fn keypair_roundtrip_single_recipient() {
+    fn new_keypairs_are_post_quantum() {
         let (public, secret) = generate_keypair();
-        assert!(public.starts_with("age1"));
-        assert!(secret.starts_with("AGE-SECRET-KEY-"));
-
-        let recip = parse_recipient(&public).unwrap();
-        let id = parse_identity(&secret).unwrap();
-
-        let pt = b"AI_API_KEY=sk-abc\nDB_PASSWORD=hunter2\n";
-        let ct = encrypt(pt, &[recip]).unwrap();
-        assert_ne!(ct, pt, "ciphertext must differ from plaintext");
-        let out = decrypt(&ct, &id).unwrap();
-        assert_eq!(out, pt);
+        assert!(public.starts_with("age1pq1"));
+        assert!(secret.starts_with("AGE-SECRET-KEY-PQ-1"));
+        assert_eq!(recipient_kind(&public), Some(KeyKind::Pq));
+        assert_eq!(parse_identity(&secret).unwrap().kind(), KeyKind::Pq);
     }
 
     #[test]
-    fn public_derivable_from_secret() {
+    fn pq_roundtrip_single_recipient() {
         let (public, secret) = generate_keypair();
-        assert_eq!(public_from_secret(&secret).unwrap(), public);
+        let pt = b"AI_API_KEY=sk-abc\nDB_PASSWORD=hunter2\n";
+        let ct = encrypt(pt, &[recip(&public)]).unwrap();
+        assert_ne!(ct, pt, "ciphertext must differ from plaintext");
+        assert!(is_post_quantum(&ct));
+        assert_eq!(decrypt(&ct, &ids(&[&secret])).unwrap(), pt);
+    }
+
+    #[test]
+    fn legacy_roundtrip_still_works() {
+        let (public, secret) = legacy_keypair_for_tests();
+        assert!(public.starts_with("age1") && !public.starts_with("age1pq1"));
+        assert_eq!(recipient_kind(&public), Some(KeyKind::Legacy));
+        let ct = encrypt(b"X=1\n", &[recip(&public)]).unwrap();
+        assert!(!is_post_quantum(&ct));
+        assert_eq!(decrypt(&ct, &ids(&[&secret])).unwrap(), b"X=1\n");
+    }
+
+    #[test]
+    fn public_derivable_from_secret_both_kinds() {
+        let (public, secret) = generate_keypair();
+        assert_eq!(parse_identity(&secret).unwrap().public(), public);
+        let (public, secret) = legacy_keypair_for_tests();
+        assert_eq!(parse_identity(&secret).unwrap().public(), public);
     }
 
     #[test]
     fn multi_recipient_each_can_decrypt() {
         let (pub_a, sec_a) = generate_keypair();
         let (pub_b, sec_b) = generate_keypair();
-        let recips = [
-            parse_recipient(&pub_a).unwrap(),
-            parse_recipient(&pub_b).unwrap(),
-        ];
-
         let pt = b"TOKEN=xyz\n";
-        let ct = encrypt(pt, &recips).unwrap();
-
+        let ct = encrypt(pt, &[recip(&pub_a), recip(&pub_b)]).unwrap();
         // Both identities independently decrypt the same ciphertext.
-        assert_eq!(decrypt(&ct, &parse_identity(&sec_a).unwrap()).unwrap(), pt);
-        assert_eq!(decrypt(&ct, &parse_identity(&sec_b).unwrap()).unwrap(), pt);
+        assert_eq!(decrypt(&ct, &ids(&[&sec_a])).unwrap(), pt);
+        assert_eq!(decrypt(&ct, &ids(&[&sec_b])).unwrap(), pt);
+    }
+
+    #[test]
+    fn mixed_recipient_kinds_are_refused() {
+        let (pq, _) = generate_keypair();
+        let (legacy, _) = legacy_keypair_for_tests();
+        assert!(matches!(
+            encrypt(b"X=1\n", &[recip(&pq), recip(&legacy)]),
+            Err(CryptoError::MixedRecipients)
+        ));
+    }
+
+    #[test]
+    fn several_identities_open_either_kind_of_store() {
+        // The migration case: one identity file holding a PQ key and the old legacy key.
+        let (pq_pub, pq_sec) = generate_keypair();
+        let (old_pub, old_sec) = legacy_keypair_for_tests();
+        let both = ids(&[&pq_sec, &old_sec]);
+        let new_store = encrypt(b"A=1\n", &[recip(&pq_pub)]).unwrap();
+        let old_store = encrypt(b"B=2\n", &[recip(&old_pub)]).unwrap();
+        assert_eq!(decrypt(&new_store, &both).unwrap(), b"A=1\n");
+        assert_eq!(decrypt(&old_store, &both).unwrap(), b"B=2\n");
+        assert!(is_recipient_of(&old_store, &both));
     }
 
     #[test]
     fn wrong_identity_cannot_decrypt() {
         let (pub_a, _sec_a) = generate_keypair();
         let (_pub_b, sec_b) = generate_keypair(); // B is NOT a recipient
-
-        let ct = encrypt(b"SECRET=1\n", &[parse_recipient(&pub_a).unwrap()]).unwrap();
-        let err = decrypt(&ct, &parse_identity(&sec_b).unwrap());
+        let ct = encrypt(b"SECRET=1\n", &[recip(&pub_a)]).unwrap();
+        let err = decrypt(&ct, &ids(&[&sec_b]));
         assert!(matches!(err, Err(CryptoError::Decrypt(_))));
     }
 
     #[test]
-    fn stanza_count_matches_recipient_count() {
-        let keys: Vec<_> = (0..3).map(|_| generate_keypair()).collect();
+    fn stanza_count_matches_recipient_count_and_kind() {
+        let pq: Vec<_> = (0..3).map(|_| generate_keypair()).collect();
+        let legacy: Vec<_> = (0..2).map(|_| legacy_keypair_for_tests()).collect();
         for n in 1..=3 {
-            let recips: Vec<_> = keys[..n]
-                .iter()
-                .map(|(p, _)| parse_recipient(p).unwrap())
-                .collect();
+            let recips: Vec<_> = pq[..n].iter().map(|(p, _)| recip(p)).collect();
             let ct = encrypt(b"X=1\n", &recips).unwrap();
-            assert_eq!(count_x25519_stanzas(&ct), Some(n));
+            assert_eq!(count_stanzas(&ct), Some(StanzaCount { pq: n, legacy: 0 }));
         }
-        assert_eq!(count_x25519_stanzas(b"not an age file"), None);
+        let recips: Vec<_> = legacy.iter().map(|(p, _)| recip(p)).collect();
+        let ct = encrypt(b"X=1\n", &recips).unwrap();
+        assert_eq!(count_stanzas(&ct), Some(StanzaCount { pq: 0, legacy: 2 }));
+
+        assert_eq!(count_stanzas(b"not an age file"), None);
         assert_eq!(
-            count_x25519_stanzas(b"age-encryption.org/v1\n-> X25519 abc\n"),
+            count_stanzas(b"age-encryption.org/v1\n-> X25519 abc\n"),
             None
         );
     }
@@ -310,9 +513,9 @@ mod tests {
     fn is_recipient_of_checks_membership() {
         let (pub_a, sec_a) = generate_keypair();
         let (_pub_b, sec_b) = generate_keypair();
-        let ct = encrypt(b"X=1\n", &[parse_recipient(&pub_a).unwrap()]).unwrap();
-        assert!(is_recipient_of(&ct, &parse_identity(&sec_a).unwrap()));
-        assert!(!is_recipient_of(&ct, &parse_identity(&sec_b).unwrap()));
+        let ct = encrypt(b"X=1\n", &[recip(&pub_a)]).unwrap();
+        assert!(is_recipient_of(&ct, &ids(&[&sec_a])));
+        assert!(!is_recipient_of(&ct, &ids(&[&sec_b])));
     }
 
     #[test]
@@ -326,13 +529,13 @@ mod tests {
     #[test]
     fn corrupt_ciphertext_fails_cleanly() {
         let (public, secret) = generate_keypair();
-        let mut ct = encrypt(b"X=1\n", &[parse_recipient(&public).unwrap()]).unwrap();
+        let mut ct = encrypt(b"X=1\n", &[recip(&public)]).unwrap();
         // Flip bytes in the body to trigger a MAC/format failure, not a panic.
         let n = ct.len();
         for b in ct[n / 2..].iter_mut() {
             *b ^= 0xff;
         }
-        assert!(decrypt(&ct, &parse_identity(&secret).unwrap()).is_err());
+        assert!(decrypt(&ct, &ids(&[&secret])).is_err());
     }
 
     #[test]
@@ -342,9 +545,27 @@ mod tests {
             Err(CryptoError::BadRecipient(_))
         ));
         assert!(matches!(
+            parse_recipient("age1pq1notreallyakey"),
+            Err(CryptoError::BadRecipient(_))
+        ));
+        assert!(matches!(
             parse_identity("not-a-secret"),
             Err(CryptoError::BadIdentity)
         ));
+        assert!(matches!(
+            parse_identity("AGE-SECRET-KEY-PQ-1NOTAKEY"),
+            Err(CryptoError::BadIdentity)
+        ));
+    }
+
+    #[test]
+    fn abbreviates_only_long_keys() {
+        let (pq, _) = generate_keypair();
+        let (legacy, _) = legacy_keypair_for_tests();
+        let short = abbreviate_key(&pq);
+        assert!(short.len() < 40, "{short}");
+        assert!(short.starts_with("age1pq1") && short.contains('…'));
+        assert_eq!(abbreviate_key(&legacy), legacy);
     }
 
     // --- dotenv parsing (ported, unchanged semantics) ---

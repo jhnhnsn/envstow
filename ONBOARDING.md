@@ -94,10 +94,11 @@ Your key is **per machine**, not per project — so make it **outside the projec
 ```bash
 cd ~                # anywhere but the project
 envstow init        # generates your private key (once per machine)
-envstow pubkey      # prints your PUBLIC key (age1...) — safe to share
+envstow pubkey --clipboard   # copies your PUBLIC key (age1pq1...) — safe to share
 ```
 
-Send that `age1...` key to a current member (Slack or email is fine — it's public).
+Send that `age1pq1...` key to a current member (Slack or email is fine — it's public). It is
+long (~1,960 characters) because it is post-quantum; send the whole thing.
 Your **private** key stays in `~/.config/envstow/` and is never shared or committed.
 
 > **Why outside the project?** `recipients` is an **input to encryption, not an access list.**
@@ -111,7 +112,7 @@ Your **private** key stays in `~/.config/envstow/` and is never shared or commit
 An existing member runs:
 
 ```bash
-envstow add-recipient age1yourkey... your-name
+envstow add-recipient "age1pq1yourkey..." your-name
 git add .envstow && git commit -m "Add your-name" && git push
 ```
 

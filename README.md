@@ -13,8 +13,8 @@ command line.
   `--store <name>` / `--store-dir <path>`. Nothing committed can change which store a project
   uses, so a `git pull` can never swap your secrets underneath you. See [Stores](#stores).
 - **Self-contained:** one Rust binary. All crypto is the [`age`](https://crates.io/crates/age)
-  crate (X25519 + ChaCha20-Poly1305) compiled in — **no `sops`, no `age` CLI, nothing else to
-  install.**
+  crate compiled in — **no `sops`, no `age` CLI, nothing else to install.** Keys are
+  **post-quantum** (hybrid ML-KEM-768 + X25519); see [Post-quantum keys](#post-quantum-keys).
 - **AI-safe by construction:** agents reference secrets by **name** (`$AI_API_KEY`). A value is
   never printed unless it's safe to (not captured by an agent) or a human explicitly asks.
 
@@ -46,14 +46,14 @@ project** so they don't touch its `recipients` file:
 ```bash
 cd ~                                        # anywhere but the project
 envstow init
-envstow pubkey                              # → age1abc…   they send you this (Slack/email is fine)
+envstow pubkey --clipboard                  # copies age1pq1…  they send you this (Slack/email is fine)
 ```
 
 **You — add their key (this re-encrypts the store) and push:**
 
 ```bash
 cd my-project
-envstow add-recipient age1abc… alice
+envstow add-recipient "age1pq1…" alice      # paste the whole key — it's long (~1,960 chars)
 git add .envstow && git commit -m "Add alice" && git push
 ```
 
@@ -340,14 +340,14 @@ doesn't touch its `recipients` file:
 ```bash
 cd ~                                  # anywhere but the project
 envstow init                          # once per machine
-envstow pubkey                        # → age1abc…  send this to you (Slack/email is fine)
+envstow pubkey --clipboard            # copies age1pq1…  send this to you (Slack/email is fine)
 ```
 
 **You** — add her and push:
 
 ```bash
 cd ~/my-project
-envstow add-recipient age1abc… alice  # adds her key AND re-encrypts the store
+envstow add-recipient "age1pq1…" alice  # adds her key AND re-encrypts the store
 git add .envstow && git commit -m "Add Alice" && git push
 ```
 
@@ -364,7 +364,8 @@ git add .envstow && git commit -m "Add Alice" && git push
 > `envstow list-recipients` shows who's listed **and** checks each profile against that list,
 > naming any that needs a `reencrypt`.
 
-Only the **public** key (`age1…`) is ever shared. It lets you encrypt *to* someone, never decrypt.
+Only the **public** key (`age1pq1…`) is ever shared. It lets you encrypt *to* someone, never
+decrypt.
 
 ### 7. Remove a teammate
 
@@ -561,9 +562,9 @@ Nothing transports an external store — you send it yourself.
 
 ```bash
 # Them:
-envstow pubkey                              # → age1kk8x4…  send it over
+envstow pubkey --clipboard                  # copies age1pq1…  send it over
 # You:
-envstow --store acme add-recipient age1kk8x4… bob   # adds + re-encrypts
+envstow --store acme add-recipient "age1pq1…" bob   # adds + re-encrypts
 envstow --store acme store                  # shows the directory; send them that
 # Them: drop it at ~/.config/envstow/stores/acme/, then
 envstow --store acme list
@@ -670,7 +671,8 @@ appears when the store actually is in a git work tree.
 | `envstow delete <NAME> [--force]` | Remove one secret; re-encrypt (then **rotate**). Confirms on a TTY. |
 | `envstow get <NAME> [--show]` | Resolve one secret by name. **Masked under an agent** unless `--show`. |
 | `envstow list` | List secret **names** (never values). |
-| `envstow pubkey` | Print your age **public** key, to share so a member can add you. |
+| `envstow pubkey [--clipboard]` | Print (or copy, `-c`) your age **public** key, to share so a member can add you. |
+| `envstow keygen` | Add a post-quantum key to your identity, keeping any older key. Touches no store. |
 | `envstow unlock` | Interactive subshell with every secret set as an env var; `exit` locks. |
 | `envstow run [--only A,B] -- <cmd>` | Run one command with all — or `--only` the named — secrets. Unknown names error before spawning. |
 | `envstow status` | Show whether you're in an unlocked shell, which profile, and the loaded secret **names** (never values; reads only env markers). |
@@ -679,9 +681,10 @@ appears when the store actually is in a git work tree.
 | `eval "$(envstow refresh)"` | Unset *deleted* names an unlocked shell still holds (emits only `unset`, never a value — safe anywhere `env` isn't). |
 | `eval "$(envstow shell-init)"` | (In your shell rc, optional) install the wrapper so `set` inside an unlocked shell goes live instantly — see [First-time setup](#1-first-time-setup). |
 | `envstow add-recipient <age1…> [label]` | Add a collaborator **and** re-encrypt every profile — both steps. |
-| `envstow remove-recipient <key\|label>` | Remove a collaborator; re-encrypt every profile (then **rotate**). Refuses, changing nothing, if any profile won't open with your key. |
+| `envstow remove-recipient <key\|label>` | Remove a collaborator; re-encrypt every profile (then **rotate**). Refuses, changing nothing, if any profile won't open with your key. Takes the full key, its label, a prefix of 16+ characters, or the `head…tail` form `list-recipients` shows. |
 | `envstow list-recipients` | List collaborators (public keys + labels; yours marked), then check each profile was encrypted to that many keys — flags any that needs `reencrypt`. A count check: it can't spot one key swapped for another, except your own. |
 | `envstow reencrypt` | Re-encrypt to the current `recipients` — after someone's key was added by hand or by their `init`. |
+| `envstow migrate [--force]` | Move a store made before 0.3.0 to post-quantum keys; see [Post-quantum keys](#post-quantum-keys). |
 | `envstow profile [create <name>]` | Show the current profile, or create a new one. |
 | `envstow upgrade [--check\|--yes]` | Upgrade envstow to the latest release (`--check` just reports). |
 | `envstow profiles` | List available profiles. |
@@ -830,6 +833,49 @@ environment was never modified.
 
 ---
 
+## Post-quantum keys
+
+From 0.3.0, every key envstow generates is **post-quantum**: age's hybrid ML-KEM-768 + X25519
+type (`age1pq1…` public, `AGE-SECRET-KEY-PQ-1…` private). It stays safe unless *both* halves
+break.
+
+**Why it matters here more than most places:** a committed store is ciphertext that anyone with
+the repo keeps forever. Keys from envstow ≤ 0.2.x are plain X25519, which a large enough quantum
+computer could break — and then every old commit of the store opens. Nothing is broken today;
+this is "harvest now, decrypt later". [age itself now defaults to post-quantum keys and asks
+users to re-encrypt](https://age-encryption.org/pq-warning), and NIST deprecates X25519-style key
+exchange after 2030.
+
+**Moving a store made before 0.3.0** (one person runs the last step):
+
+```bash
+# Everyone, after `envstow upgrade`:
+envstow keygen                          # adds a PQ key to your identity; your old key stays
+envstow pubkey --clipboard              # send the PQ key to an existing member
+
+# An existing member, for each person — use the SAME label they already have:
+envstow add-recipient "age1pq1…" alice
+envstow add-recipient "$(envstow pubkey)" me   # …and your own
+
+# When everyone's PQ key is listed:
+envstow migrate                         # drops the legacy keys, re-encrypts every profile
+git add .envstow && git commit -m "Move secrets to post-quantum keys" && git push
+```
+
+While `recipients` holds both kinds, the store **stays on the legacy keys** — age can't encrypt
+one file to both, and switching early would lock out anyone not yet listed with a PQ key. Every
+write says so, and `list-recipients` shows the count of each. `migrate` matches each legacy key to
+a PQ key by label; if someone has none, it changes nothing and names them (`--force` drops
+them). It also refuses if your own PQ key isn't listed.
+
+**The past stays as it was.** `migrate` protects new versions of the store. Every earlier
+commit is still encrypted to the legacy keys. For a secret that must stay safe against a future
+quantum computer, **rotate it at its source** after migrating. Keep your legacy key in your
+identity file — it is the only key that opens those old versions.
+
+A store that is already post-quantum refuses a legacy key in `add-recipient`: the newcomer runs
+`envstow upgrade` and `envstow keygen` instead.
+
 ## Store format & version mismatches
 
 Each store begins with a plaintext `envstow-format: N` line before the age payload. It versions
@@ -838,7 +884,7 @@ the **file layout**, not the tool — most releases don't touch it (adding `dele
 tells you what to do:
 
 ```
-envstow: this store uses format 3, but your envstow only understands format 2.
+envstow: this store uses format 4, but your envstow only understands format 3.
          A teammate wrote it with a newer envstow. Update yours to read it:
            https://github.com/jhnhnsn/envstow
 ```
@@ -852,6 +898,10 @@ break it for teammates who have updated.
 store that 0.1.9 has written reports `decryption failed: Header is invalid`. Everyone sharing a
 store needs to be on ≥ 0.1.9 — no re-init or migration beyond that. Stores made by older
 versions are read fine and are upgraded in place the first time anything writes them.
+
+**Post-quantum stores need ≥ 0.3.0.** A store encrypted to post-quantum keys is written as
+format 3, so envstow 0.2.x says "update" instead of "No matching keys found". A store still on
+legacy keys stays format 2, and 0.2.x keeps working with it until your team runs `migrate`.
 
 **External stores need ≥ 0.2.0** on any machine that uses one — `--store` / `--store-dir` and
 their env vars don't exist in `0.1.x`. Nothing about this affects the store *format*, and a

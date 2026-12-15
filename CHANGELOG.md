@@ -2,6 +2,48 @@
 
 All notable changes to envstow are documented here. Versions follow [SemVer](https://semver.org).
 
+## 0.3.0
+
+**Post-quantum keys.** A committed store is ciphertext that every clone keeps forever, and the
+X25519 keys envstow generated until now are the kind a future quantum computer breaks — so every
+old commit would open ("harvest now, decrypt later"). [age now defaults to post-quantum keys and
+asks users to re-encrypt](https://age-encryption.org/pq-warning). Nothing is broken today; this
+release makes new stores post-quantum and gives existing ones a migration path.
+
+### Added
+- **Post-quantum keys by default.** `init` generates a hybrid ML-KEM-768 + X25519 key
+  (`age1pq1…` / `AGE-SECRET-KEY-PQ-1…`), via the `age` crate 0.13. Legacy X25519 keys are still
+  read everywhere; envstow never creates new ones.
+- **`envstow keygen`** — add a PQ key to your identity file, keeping any existing key (it still
+  opens older stores and every old commit). Touches no store. `init` does the same for an
+  identity that has only a legacy key.
+- **`envstow migrate [--force]`** — move a store to PQ keys: drop the legacy keys from
+  `recipients` and re-encrypt every profile. It matches each legacy key to a PQ key by label and,
+  if anyone would lose access, changes nothing and names them (`--force` drops them). It refuses
+  if your own PQ key isn't listed. It ends with the reminder that old commits stay encrypted to
+  the legacy keys — rotate any secret that must stay safe long-term.
+- **`envstow pubkey --clipboard`** (`-c`) — a PQ public key is ~1,960 characters, so copy it
+  instead of selecting it in a terminal.
+- **`remove-recipient` takes a key prefix** (16+ characters) or the `head…tail` form that
+  `list-recipients` shows, as well as the full key or label.
+
+### Changed
+- **The identity file can hold several keys**; decryption tries each (PQ first). `pubkey` prints
+  the PQ key when there is one.
+- **A `recipients` file with both kinds of key keeps the store on the legacy keys** until
+  `migrate` — age can't encrypt one file to both, and switching early would lock out anyone not
+  yet listed with a PQ key. Every write warns; `list-recipients` counts each kind.
+- **`list-recipients` on a terminal** abbreviates keys and tags each `[pq]` or `[legacy]`. Piped
+  output is unchanged (full key, then label).
+- **`add-recipient` refuses a legacy key on a store that is fully PQ** — it would drop the store
+  back to legacy encryption. The newcomer upgrades and runs `keygen` instead.
+
+### Format
+- **Store format 3 = a store encrypted to PQ keys.** A legacy store is still written as format 2,
+  so teammates on 0.2.x keep working with it until you migrate. Once a store is PQ, **everyone
+  sharing it needs envstow ≥ 0.3.0**; an older one says "update envstow" instead of "No matching
+  keys found".
+
 ## 0.2.5
 
 ### Changed

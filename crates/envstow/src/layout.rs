@@ -102,7 +102,27 @@ pub const REPO_URL: &str = "https://github.com/jhnhnsn/envstow";
 ///     envelope and reports "decryption failed: Header is invalid". That's precisely the
 ///     cryptic failure the header exists to prevent — but it can only be prevented for versions
 ///     that already know to look for it. From 2 onward, an old binary gets a real explanation.
-pub const FORMAT_VERSION: u32 = 2;
+///   * 3 — a store encrypted to post-quantum (`mlkem768x25519`) recipients, added in 0.3.0. The
+///     bytes are the same shape; what changed is that a ≤ 0.2.x binary (age 0.11) can't unwrap
+///     the new stanza and would report "No matching keys found" — indistinguishable from "you were
+///     removed". Format 3 turns that into "update envstow". It is written ONLY for PQ stores
+///     ([`LEGACY_FORMAT_VERSION`] stays on legacy ones), so a team can keep using a legacy store
+///     with mixed envstow versions until it migrates.
+pub const FORMAT_VERSION: u32 = 3;
+
+/// The format written for a store still encrypted to legacy X25519 recipients. See
+/// [`FORMAT_VERSION`]; the format a write uses follows from the ciphertext ([`format_for`]).
+pub const LEGACY_FORMAT_VERSION: u32 = 2;
+
+/// The format a store holding `ciphertext` is written as: [`FORMAT_VERSION`] if it is encrypted
+/// to post-quantum recipients, else [`LEGACY_FORMAT_VERSION`].
+pub fn format_for(ciphertext: &[u8]) -> u32 {
+    if crate::crypto::is_post_quantum(ciphertext) {
+        FORMAT_VERSION
+    } else {
+        LEGACY_FORMAT_VERSION
+    }
+}
 
 /// The header line prefixed to every store: `envstow-format: <n>\n`, before the age payload.
 ///
@@ -613,26 +633,58 @@ fn warn_if_identity_perms_loose(_path: &Path) {
     // Windows: the key lives under %APPDATA%, which is already per-user; no POSIX mode to check.
 }
 
-/// Read the identity secret string (`AGE-SECRET-KEY-...`) from the identity file.
-pub fn read_identity_secret() -> Result<String, LayoutError> {
+/// Read every identity secret string (`AGE-SECRET-KEY-...`) from the identity file, post-quantum
+/// keys first.
+///
+/// One file can hold several keys. The usual case is a PQ key added by `envstow keygen` next to
+/// the legacy X25519 key from before 0.3.0: the PQ key opens migrated stores, and the legacy key
+/// must stay because it still opens unmigrated stores and every old commit. Order matters to
+/// callers that want ONE key (`pubkey`, `init`): the first entry is the primary key.
+///
+/// The file may be an age-keygen-style file with `# ` comment lines. If it has no
+/// `AGE-SECRET-KEY-` line at all, the first non-comment line is returned so the caller reports it
+/// as an unparseable identity rather than a missing one.
+pub fn read_identity_secrets() -> Result<Vec<String>, LayoutError> {
     let path = identity_path();
     warn_if_identity_perms_loose(&path);
     let raw = fs::read_to_string(&path).map_err(|_| LayoutError::NoIdentity(path.clone()))?;
-    // The file may be an age-keygen-style file with `# ` comment lines; take the first
-    // AGE-SECRET-KEY line, else the first non-comment non-blank line.
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.starts_with("AGE-SECRET-KEY-") {
-            return Ok(t.to_string());
-        }
+    let keys: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|t| t.starts_with("AGE-SECRET-KEY-"))
+        .collect();
+    if !keys.is_empty() {
+        let (pq, legacy): (Vec<&str>, Vec<&str>) = keys
+            .into_iter()
+            .partition(|t| t.starts_with("AGE-SECRET-KEY-PQ-"));
+        return Ok(pq.into_iter().chain(legacy).map(str::to_string).collect());
     }
-    for line in raw.lines() {
-        let t = line.trim();
-        if !t.is_empty() && !t.starts_with('#') {
-            return Ok(t.to_string());
-        }
+    raw.lines()
+        .map(str::trim)
+        .find(|t| !t.is_empty() && !t.starts_with('#'))
+        .map(|t| vec![t.to_string()])
+        .ok_or(LayoutError::Empty("identity file"))
+}
+
+/// Append another secret key to the EXISTING identity file, keeping every key already in it.
+/// Used to add a post-quantum key beside a legacy one; never replaces anything, since an old key
+/// is still the only thing that opens old commits. Re-applies owner-only permissions.
+pub fn append_identity(secret: &str) -> Result<PathBuf, LayoutError> {
+    let path = identity_path();
+    let mut raw = fs::read_to_string(&path).map_err(|_| LayoutError::NoIdentity(path.clone()))?;
+    if !raw.is_empty() && !raw.ends_with('\n') {
+        raw.push('\n');
     }
-    Err(LayoutError::Empty("identity file"))
+    raw.push_str(
+        "# post-quantum key added by envstow — keep the key(s) above: they open older stores.\n",
+    );
+    raw.push_str(secret);
+    raw.push('\n');
+    let result = fs::write(&path, raw.as_bytes()).map_err(|e| LayoutError::Io(e.to_string()));
+    zeroize::Zeroize::zeroize(&mut raw);
+    result?;
+    set_owner_only(&path)?;
+    Ok(path)
 }
 
 /// Write a new identity file with the given secret string, creating parent dirs. On Unix the
@@ -700,7 +752,7 @@ pub fn parse_recipients(text: &str) -> Vec<Recipient> {
 pub fn render_recipients(recipients: &[Recipient]) -> String {
     let mut s = String::from(
         "# envstow recipients — age PUBLIC keys that can decrypt the store.\n\
-         # One `age1...` per line; add a `# Name` label if you like.\n\
+         # One `age1pq1...` (post-quantum) or legacy `age1...` key per line; add a `# Name` label.\n\
          # After editing, run `envstow reencrypt` (or add/remove-recipient) to re-key the store.\n",
     );
     for r in recipients {
@@ -811,7 +863,7 @@ pub fn write_store(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| LayoutError::Io(e.to_string()))?;
     }
-    let mut out = format!("{FORMAT_PREFIX}{FORMAT_VERSION}\n").into_bytes();
+    let mut out = format!("{FORMAT_PREFIX}{}\n", format_for(ciphertext)).into_bytes();
     out.extend_from_slice(ciphertext);
     fs::write(path, out).map_err(|e| LayoutError::Io(e.to_string()))
 }
@@ -963,7 +1015,9 @@ mod tests {
         );
         assert_eq!(
             fs::read(&store).unwrap(),
-            format!("{FORMAT_PREFIX}{FORMAT_VERSION}\nage-encryption.org/v1\ntheirs").into_bytes(),
+            // Fake ciphertext with no PQ stanza, so it was written in the legacy format.
+            format!("{FORMAT_PREFIX}{LEGACY_FORMAT_VERSION}\nage-encryption.org/v1\ntheirs")
+                .into_bytes(),
             "the refused write must leave THEIR change intact"
         );
 
@@ -1049,14 +1103,42 @@ mod tests {
             "the refused write must leave the file untouched"
         );
 
-        // A store at our own format is fine to overwrite, and gets the header back.
+        // A store at our own format is fine to overwrite, and gets the header back — the format
+        // that matches the new ciphertext (legacy here: the fake payload has no PQ stanza).
         let ours = dir.join("ours.enc");
         fs::write(&ours, format!("{FORMAT_PREFIX}{FORMAT_VERSION}\nold")).unwrap();
         write_store(&ours, b"age-encryption.org/v1\nnew", None).unwrap();
         assert_eq!(
             fs::read(&ours).unwrap(),
-            format!("{FORMAT_PREFIX}{FORMAT_VERSION}\nage-encryption.org/v1\nnew").into_bytes()
+            format!("{FORMAT_PREFIX}{LEGACY_FORMAT_VERSION}\nage-encryption.org/v1\nnew")
+                .into_bytes()
         );
+    }
+
+    #[test]
+    fn the_written_format_follows_the_key_kind() {
+        use crate::crypto;
+        let dir = env::temp_dir().join(format!("envstow-fmt-kind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (pq, _) = crypto::generate_keypair();
+        let (legacy, _) = crypto::legacy_keypair_for_tests();
+        for (key, want) in [(pq, FORMAT_VERSION), (legacy, LEGACY_FORMAT_VERSION)] {
+            let ct = crypto::encrypt(b"X=1\n", &[crypto::parse_recipient(&key).unwrap()]).unwrap();
+            let store = dir.join(format!("{want}.enc"));
+            write_store(&store, &ct, None).unwrap();
+            assert_eq!(store_format(&store).unwrap(), Some(want));
+            // And it reads back: format 3 is within what this binary understands.
+            assert_eq!(
+                StoreVersion::read(&store)
+                    .unwrap()
+                    .split_ciphertext(&store)
+                    .unwrap(),
+                ct
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -27,8 +27,7 @@ pub fn load_secrets_versioned(
     profile: &str,
 ) -> Result<(Secrets, layout::StoreVersion), AppError> {
     let paths = layout::locate_in(sel, profile)?;
-    let secret = layout::read_identity_secret()?;
-    let identity = crypto::parse_identity(&secret)?;
+    let identities = load_identities()?;
     // A missing store for a NAMED profile means the profile doesn't exist — point the user at
     // `profile create` rather than the generic "no store" error (guards against typos too).
     if !paths.store.is_file() && profile != layout::DEFAULT_PROFILE {
@@ -42,10 +41,10 @@ pub fn load_secrets_versioned(
     let version = layout::StoreVersion::read(&paths.store)?;
     let ciphertext = version.split_ciphertext(&paths.store)?;
 
-    let mut text = crypto::decrypt_to_text(&ciphertext, &identity).map_err(|e| {
+    let mut text = crypto::decrypt_to_text(&ciphertext, &identities).map_err(|e| {
         AppError::msg(explain_decrypt_failure(
             e.to_string(),
-            &secret,
+            &identities,
             &paths.recipients,
         ))
     })?;
@@ -71,18 +70,45 @@ pub fn load_secrets_versioned(
 /// We can tell the cases apart without any crypto: compare our public key against the recipients
 /// file. If we're absent, we were never added. If we're present but decryption still failed, the
 /// store is stale — encrypted before our key was listed, and someone needs to `reencrypt`.
-fn explain_decrypt_failure(original: String, secret: &str, recipients_path: &Path) -> String {
+fn explain_decrypt_failure(
+    original: String,
+    identities: &[crypto::AgeIdentity],
+    recipients_path: &Path,
+) -> String {
     // Only reinterpret the "your key doesn't open this" case; other failures (corrupt file, bad
     // format) should keep their own message.
     if !original.contains("No matching keys") {
         return original;
     }
-    let Ok(public) = crypto::public_from_secret(secret) else {
+    let Some(primary) = identities.first() else {
         return original;
     };
-    let listed = layout::read_recipients(recipients_path)
-        .map(|rs| rs.iter().any(|r| r.key == public))
-        .unwrap_or(false);
+    let public = primary.public();
+    let ours: Vec<String> = identities.iter().map(crypto::AgeIdentity::public).collect();
+    let recipients = layout::read_recipients(recipients_path).unwrap_or_default();
+    let listed = recipients.iter().any(|r| ours.contains(&r.key));
+
+    // Listed with a PQ key, but the store still holds legacy keys: it keeps being encrypted to
+    // the legacy keys only (age can't mix the two), so no re-encrypt will add us. Only the
+    // migration does.
+    let legacy_remain = recipients
+        .iter()
+        .any(|r| crypto::recipient_kind(&r.key) == Some(crypto::KeyKind::Legacy));
+    let listed_pq_only = recipients.iter().any(|r| {
+        ours.contains(&r.key) && crypto::recipient_kind(&r.key) == Some(crypto::KeyKind::Pq)
+    }) && !recipients.iter().any(|r| {
+        ours.contains(&r.key) && crypto::recipient_kind(&r.key) == Some(crypto::KeyKind::Legacy)
+    });
+    if listed_pq_only && legacy_remain {
+        return format!(
+            "your post-quantum key is listed in `{}`, but this store still uses legacy keys.\n\
+             \x20  age can't encrypt one file to both kinds, so the store stays on the legacy keys \
+             until\n\
+             \x20  the team migrates. Ask an existing recipient to run:\n\
+             \x20    envstow migrate",
+            recipients_path.display()
+        );
+    }
 
     // How the re-keyed store gets BACK to you depends on how this store is shared. A committed
     // store travels by git; a central or synced-folder store does not, and telling someone to
@@ -158,7 +184,7 @@ pub fn write_secrets(
     if recipients.is_empty() {
         return Err(AppError::msg("no recipients — cannot encrypt."));
     }
-    let recips = parse_all_recipients(&recipients)?;
+    let recips = encryption_recipients(&recipients)?;
 
     // Multi-line values are stored base64-encoded (see crypto::encode_value), so the dotenv
     // store stays one line per key. render_dotenv applies the encoding.
@@ -174,15 +200,14 @@ pub fn write_secrets(
 /// Decrypt the store with our identity and re-encrypt it to `recipients`. Used after any change
 /// to the recipient set. Plaintext is zeroized.
 pub fn reencrypt_store(store: &Path, recipients: &[Recipient]) -> crate::Cmd {
-    let secret = layout::read_identity_secret()?;
-    let identity = crypto::parse_identity(&secret)?;
+    let identities = load_identities()?;
     // Its own read-modify-write cycle, so it needs the same concurrency guard as `set`/`delete`:
     // re-encrypting stale contents would drop whatever landed in between.
     let version = layout::StoreVersion::read(store)?;
     let ciphertext = version.split_ciphertext(store)?;
-    let mut plaintext = crypto::decrypt(&ciphertext, &identity)?;
+    let mut plaintext = crypto::decrypt(&ciphertext, &identities)?;
 
-    let recips = match parse_all_recipients(recipients) {
+    let recips = match encryption_recipients(recipients) {
         Ok(r) => r,
         Err(e) => {
             plaintext.zeroize();
@@ -212,9 +237,8 @@ pub fn change_recipients(
     recipients_path: &Path,
     recipients: &[Recipient],
 ) -> crate::Cmd {
-    let recips = parse_all_recipients(recipients)?;
-    let secret = layout::read_identity_secret()?;
-    let identity = crypto::parse_identity(&secret)?;
+    let recips = encryption_recipients(recipients)?;
+    let identities = load_identities()?;
 
     let mut opened = Vec::new();
     for profile in layout::list_profiles(root) {
@@ -223,7 +247,7 @@ pub fn change_recipients(
         let plaintext = version
             .split_ciphertext(&store)
             .map_err(AppError::from)
-            .and_then(|ct| crypto::decrypt(&ct, &identity).map_err(AppError::from))
+            .and_then(|ct| crypto::decrypt(&ct, &identities).map_err(AppError::from))
             .map_err(|e| {
                 AppError::msg(format!(
                     "can't decrypt profile '{profile}' ({e}), so it can't be re-encrypted to the \
@@ -272,8 +296,18 @@ pub fn change_recipients(
 
 /// Encrypt a plaintext payload to a recipient set (helper for init's empty store).
 pub fn encrypt_payload(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>, String> {
-    let recips = parse_all_recipients(recipients)?;
+    let recips = encryption_recipients(recipients)?;
     crypto::encrypt(plaintext, &recips).map_err(|e| e.to_string())
+}
+
+/// Parse every key in the identity file (PQ first). Fails on the first unparseable one.
+pub fn load_identities() -> Result<Vec<crypto::AgeIdentity>, AppError> {
+    let secrets = Zeroizing::new(layout::read_identity_secrets()?);
+    let mut out = Vec::with_capacity(secrets.len());
+    for s in secrets.iter() {
+        out.push(crypto::parse_identity(s)?);
+    }
+    Ok(out)
 }
 
 /// True if `v` both starts and ends with the same quote char — the one case where writing it
@@ -308,12 +342,45 @@ pub fn render_dotenv(vars: &[(String, String)]) -> String {
     payload
 }
 
-/// Parse every recipient string into an age recipient, failing on the first bad one.
-fn parse_all_recipients(recipients: &[Recipient]) -> Result<Vec<age::x25519::Recipient>, String> {
-    recipients
+/// The keys a store is actually encrypted to, given the recipients file. Fails on the first
+/// unparseable key.
+///
+/// age can't encrypt one file to post-quantum and legacy keys together, and a recipients file
+/// holds both kinds while a team migrates: people add their PQ keys (`envstow keygen`) before
+/// anyone runs `envstow migrate`. Until then the store stays on the LEGACY keys, so nobody who
+/// can read it today is locked out mid-transition. The PQ keys take over when `migrate` removes
+/// the legacy ones. A one-line warning says so on every write.
+pub fn encryption_recipients(
+    recipients: &[Recipient],
+) -> Result<Vec<crypto::AgeRecipient>, String> {
+    let parsed: Vec<crypto::AgeRecipient> = recipients
         .iter()
         .map(|r| crypto::parse_recipient(&r.key).map_err(|e| e.to_string()))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    let pq = parsed
+        .iter()
+        .filter(|r| r.kind() == crypto::KeyKind::Pq)
+        .count();
+    let legacy = parsed.len() - pq;
+    if legacy == 0 {
+        return Ok(parsed);
+    }
+    if pq > 0 {
+        eprintln!(
+            "⚠️  envstow: {pq} post-quantum key(s) in recipients are NOT used yet — the store stays \
+             on its {legacy} legacy key(s)\n\
+             \x20  until every recipient has a PQ key. Then run `envstow migrate`."
+        );
+    } else {
+        eprintln!(
+            "⚠️  envstow: this store uses legacy (non-post-quantum) keys. Plan a move: \
+             `envstow migrate`."
+        );
+    }
+    Ok(parsed
+        .into_iter()
+        .filter(|r| r.kind() == crypto::KeyKind::Legacy)
+        .collect())
 }
 
 #[cfg(test)]
