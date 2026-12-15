@@ -151,7 +151,7 @@ fn explain_decrypt_failure(
 /// Whether this store looks like a committed, git-distributed one — i.e. it sits in a
 /// `.envstow/` directory inside a git work tree. Used only to pick which "how do I get the
 /// re-keyed store" advice to print; a wrong guess costs a slightly-off hint, never correctness.
-fn is_committed_store(recipients_path: &Path) -> bool {
+pub fn is_committed_store(recipients_path: &Path) -> bool {
     let Some(root) = recipients_path.parent() else {
         return false;
     };
@@ -185,6 +185,12 @@ pub fn write_secrets(
         return Err(AppError::msg("no recipients — cannot encrypt."));
     }
     let recips = encryption_recipients(&recipients)?;
+    if let Some(hint) = load_identities()
+        .ok()
+        .and_then(|ids| rotation_hint(&recipients, &ids))
+    {
+        eprintln!("{hint}");
+    }
 
     // Multi-line values are stored base64-encoded (see crypto::encode_value), so the dotenv
     // store stays one line per key. render_dotenv applies the encoding.
@@ -300,6 +306,100 @@ pub fn encrypt_payload(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec
     crypto::encrypt(plaintext, &recips).map_err(|e| e.to_string())
 }
 
+/// What `rotate-key` would do to one store's recipients.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rotation {
+    /// The store already lists your current key, and none of your older keys can go.
+    NothingToDo,
+    /// None of your keys is listed: you can't open this store, so you can't re-key it.
+    NotARecipient,
+    /// Write these recipients (and re-encrypt every profile to them).
+    Rekey {
+        recipients: Vec<Recipient>,
+        /// How many of your older keys were removed.
+        removed: usize,
+        /// Your legacy key had to stay: other legacy keys remain, so the store stays on legacy
+        /// encryption, and removing yours would lock you out until `migrate`.
+        kept_legacy: bool,
+    },
+}
+
+/// Plan the move of one store from your older key(s) to `current`, your current key.
+///
+/// `ours` is every public key in your identity file; `current` is the first of them. Each of your
+/// older keys is replaced by `current` in place, keeping its label (so `migrate` can still pair
+/// legacy and PQ keys by label) — except a legacy key in a store that still has OTHER legacy
+/// keys. Such a store stays on legacy encryption until `migrate` (age can't mix the kinds), so
+/// removing your legacy key would lock you out; it stays, and `current` is added beside it.
+pub fn plan_rotation(recipients: &[Recipient], ours: &[String], current: &str) -> Rotation {
+    let is_ours_old = |r: &Recipient| r.key != current && ours.contains(&r.key);
+    let Some(first_old) = recipients.iter().position(is_ours_old) else {
+        return if recipients.iter().any(|r| r.key == current) {
+            Rotation::NothingToDo
+        } else {
+            Rotation::NotARecipient
+        };
+    };
+    let is_legacy = |k: &str| crypto::recipient_kind(k) == Some(crypto::KeyKind::Legacy);
+    let others_legacy = recipients
+        .iter()
+        .any(|r| !ours.contains(&r.key) && is_legacy(&r.key));
+
+    let mut out = Vec::with_capacity(recipients.len());
+    let (mut removed, mut kept_legacy) = (0, false);
+    for r in recipients {
+        if !is_ours_old(r) {
+            out.push(r.clone());
+        } else if is_legacy(&r.key) && others_legacy {
+            kept_legacy = true;
+            out.push(r.clone());
+        } else {
+            removed += 1;
+        }
+    }
+    if !out.iter().any(|r| r.key == current) {
+        // Take the place (and label) of the first old key, so the file reads the same.
+        let at = recipients[..first_old]
+            .iter()
+            .filter(|r| out.contains(r))
+            .count();
+        out.insert(
+            at,
+            Recipient {
+                key: current.to_string(),
+                label: recipients[first_old].label.clone(),
+            },
+        );
+    }
+    if out == recipients {
+        return Rotation::NothingToDo;
+    }
+    Rotation::Rekey {
+        recipients: out,
+        removed,
+        kept_legacy,
+    }
+}
+
+/// A one-line hint when this store lists one of your older keys but not your current one — i.e.
+/// a store you haven't moved over since `rotate-key --new`. `None` otherwise.
+pub fn rotation_hint(
+    recipients: &[Recipient],
+    identities: &[crypto::AgeIdentity],
+) -> Option<String> {
+    let current = identities.first()?.public();
+    let ours: Vec<String> = identities.iter().map(crypto::AgeIdentity::public).collect();
+    let lists_current = recipients.iter().any(|r| r.key == current);
+    let lists_old = recipients
+        .iter()
+        .any(|r| r.key != current && ours.contains(&r.key));
+    (lists_old && !lists_current).then(|| {
+        "ℹ️  envstow: this store still uses an older key of yours. Run `envstow rotate-key` to \
+         move it to your current key."
+            .to_string()
+    })
+}
+
 /// Parse every key in the identity file (PQ first). Fails on the first unparseable one.
 pub fn load_identities() -> Result<Vec<crypto::AgeIdentity>, AppError> {
     let secrets = Zeroizing::new(layout::read_identity_secrets()?);
@@ -387,6 +487,74 @@ pub fn encryption_recipients(
 mod tests {
     use super::*;
     use crate::crypto;
+
+    fn r(key: &str, label: &str) -> Recipient {
+        Recipient {
+            key: key.to_string(),
+            label: Some(label.to_string()),
+        }
+    }
+
+    #[test]
+    fn rotation_replaces_old_keys_in_place_keeping_the_label() {
+        let (old, new) = (crypto::generate_keypair().0, crypto::generate_keypair().0);
+        let (other, _) = crypto::generate_keypair();
+        let rs = [r(&other, "alice"), r(&old, "me")];
+        let ours = [new.clone(), old.clone()];
+        assert_eq!(
+            plan_rotation(&rs, &ours, &new),
+            Rotation::Rekey {
+                recipients: vec![r(&other, "alice"), r(&new, "me")],
+                removed: 1,
+                kept_legacy: false,
+            }
+        );
+    }
+
+    #[test]
+    fn rotation_is_idempotent_and_needs_one_of_your_keys() {
+        let (old, new) = (crypto::generate_keypair().0, crypto::generate_keypair().0);
+        let (other, _) = crypto::generate_keypair();
+        let ours = [new.clone(), old.clone()];
+        assert_eq!(
+            plan_rotation(&[r(&new, "me")], &ours, &new),
+            Rotation::NothingToDo
+        );
+        assert_eq!(
+            plan_rotation(&[r(&other, "alice")], &ours, &new),
+            Rotation::NotARecipient
+        );
+    }
+
+    #[test]
+    fn rotation_keeps_your_legacy_key_while_others_are_legacy() {
+        let (mine, _) = crypto::legacy_keypair_for_tests();
+        let (theirs, _) = crypto::legacy_keypair_for_tests();
+        let (new, _) = crypto::generate_keypair();
+        let ours = [new.clone(), mine.clone()];
+        let rs = [r(&mine, "me"), r(&theirs, "bob")];
+        assert_eq!(
+            plan_rotation(&rs, &ours, &new),
+            Rotation::Rekey {
+                recipients: vec![r(&new, "me"), r(&mine, "me"), r(&theirs, "bob")],
+                removed: 0,
+                kept_legacy: true,
+            }
+        );
+        // Run again: the current key is listed and the legacy key must stay — nothing to do.
+        let after = [r(&new, "me"), r(&mine, "me"), r(&theirs, "bob")];
+        assert_eq!(plan_rotation(&after, &ours, &new), Rotation::NothingToDo);
+
+        // Alone on the store, the legacy key goes: the store becomes post-quantum.
+        assert_eq!(
+            plan_rotation(&[r(&mine, "me")], &ours, &new),
+            Rotation::Rekey {
+                recipients: vec![r(&new, "me")],
+                removed: 1,
+                kept_legacy: false,
+            }
+        );
+    }
 
     #[test]
     fn render_dotenv_roundtrips_through_parse() {

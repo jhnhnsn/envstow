@@ -2668,3 +2668,151 @@ fn remove_recipient_accepts_a_prefix_or_the_abbreviated_key() {
     // A short prefix is not enough.
     assert_ne!(owner.run(&["remove-recipient", "age1pq1"], "").code, 0);
 }
+
+// ---------------------------------------------------------------------------
+// rotate-key (0.3.1)
+// ---------------------------------------------------------------------------
+
+/// Whether `who` can read A=1 from `repo`'s store.
+fn reads_a(repo: &Repo, who: &Repo) -> bool {
+    run_as(
+        repo,
+        who,
+        &["run", "--", "sh", "-c", "test \"$A\" = 1 && echo OK"],
+    )
+    .stdout
+    .contains("OK")
+}
+
+#[test]
+fn rotate_key_moves_one_store_at_a_time() {
+    // One person, two projects, one identity file (`me`'s).
+    let me = Repo::new("rot-me");
+    let other = Repo::new("rot-other-project");
+    assert_eq!(me.run(&["init", "--no-skill"], "").code, 0);
+    assert_eq!(me.run(&["set", "A"], "1").code, 0);
+    assert_eq!(run_as(&other, &me, &["init", "--no-skill"]).code, 0);
+    assert_eq!(
+        other
+            .run_env(
+                &["set", "A"],
+                "1",
+                "ENVSTOW_IDENTITY",
+                me.identity.to_str().unwrap()
+            )
+            .code,
+        0
+    );
+    let old = pubkey(&me);
+
+    let out = me.run(&["rotate-key", "--new"], "");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let new = pubkey(&me);
+    assert!(
+        new.starts_with("age1pq1") && new != old,
+        "a new current key"
+    );
+
+    // The identity keeps the old key, below a retired marker, and stays owner-only.
+    let id = std::fs::read_to_string(&me.identity).unwrap();
+    assert_eq!(id.matches("AGE-SECRET-KEY-PQ-1").count(), 2);
+    assert!(id.contains("# retired "), "old keys are marked");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&me.identity)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "identity stays owner-only");
+    }
+
+    // This store moved: only the new key, same label, still readable.
+    let recips = std::fs::read_to_string(me.recipients()).unwrap();
+    assert!(recips.contains(&format!("{new}  # me")), "{recips}");
+    assert!(!recips.contains(&old));
+    assert!(reads_a(&me, &me));
+
+    // The other project still uses the old key: it still opens, and it is flagged.
+    assert!(reads_a(&other, &me), "the retired key still opens it");
+    let ls = run_as(&other, &me, &["list-recipients"]);
+    assert!(ls.stdout.contains("(you, retired key)"), "{}", ls.stdout);
+    assert!(ls.stderr.contains("envstow rotate-key"), "{}", ls.stderr);
+    let set = other.run_env(
+        &["set", "B"],
+        "2",
+        "ENVSTOW_IDENTITY",
+        me.identity.to_str().unwrap(),
+    );
+    assert!(set.stderr.contains("older key of yours"), "{}", set.stderr);
+
+    // Plain rotate-key moves it; a second run is a no-op that changes nothing.
+    let rot = run_as(&other, &me, &["rotate-key"]);
+    assert_eq!(rot.code, 0, "{}", rot.stderr);
+    let recips = std::fs::read_to_string(other.recipients()).unwrap();
+    assert!(recips.contains(&new) && !recips.contains(&old), "{recips}");
+    assert!(reads_a(&other, &me));
+    let before = std::fs::read(other.store()).unwrap();
+    let again = run_as(&other, &me, &["rotate-key"]);
+    assert_eq!(again.code, 0);
+    assert!(again.stderr.contains("nothing to do"), "{}", again.stderr);
+    assert_eq!(std::fs::read(other.store()).unwrap(), before);
+    assert_eq!(pubkey(&me), new, "plain rotate-key never makes a key");
+}
+
+#[test]
+fn rotate_key_refuses_a_store_without_your_key() {
+    let owner = Repo::new("rot-owner");
+    let stranger = Repo::new("rot-stranger");
+    assert_eq!(owner.run(&["init", "--no-skill"], "").code, 0);
+    assert_eq!(stranger.run(&["keygen"], "").code, 0);
+    let before = std::fs::read(owner.recipients()).unwrap();
+    let out = run_as(&owner, &stranger, &["rotate-key"]);
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("none of your keys"), "{}", out.stderr);
+    assert_eq!(std::fs::read(owner.recipients()).unwrap(), before);
+}
+
+#[test]
+fn rotate_key_keeps_your_legacy_key_on_a_shared_legacy_store() {
+    let owner = Repo::new("rot-legacy");
+    let bob = Repo::new("rot-legacy-bob");
+    let mine = legacy_store(&owner);
+    let bob_legacy = legacy_identity(&bob);
+    assert_eq!(
+        owner.run(&["add-recipient", &bob_legacy, "bob"], "").code,
+        0
+    );
+
+    let out = owner.run(&["rotate-key", "--new"], "");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("Your legacy key stays"),
+        "{}",
+        out.stderr
+    );
+    let recips = std::fs::read_to_string(owner.recipients()).unwrap();
+    assert!(recips.contains(&mine), "legacy key kept: {recips}");
+    assert!(recips.contains(&pubkey(&owner)), "PQ key added: {recips}");
+    // The store stays legacy, so nobody — owner or bob — is locked out.
+    assert_eq!(store_header(&owner), "envstow-format: 2");
+    assert!(reads_old(&owner, &owner));
+    assert!(reads_old(&owner, &bob));
+}
+
+#[test]
+fn rotate_key_new_works_outside_a_project() {
+    let me = Repo::new("rot-nowhere");
+    assert_eq!(me.run(&["keygen"], "").code, 0);
+    let old = pubkey(&me);
+    let out = me.run(&["rotate-key", "--new"], "");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stderr.contains("in each project"), "{}", out.stderr);
+    assert_ne!(pubkey(&me), old);
+
+    // Without an identity there is nothing to rotate.
+    let empty = Repo::new("rot-noid");
+    let out = empty.run(&["rotate-key", "--new"], "");
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("envstow init"), "{}", out.stderr);
+}

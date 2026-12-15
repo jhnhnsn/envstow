@@ -54,6 +54,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use zeroize::Zeroize;
+
 /// The repo's store directory. A `.envstow` FILE is a leftover redirect from an older scheme
 /// and is refused rather than followed — see the module docs.
 pub const ENVSTOW_DIR: &str = ".envstow";
@@ -681,7 +683,7 @@ pub fn append_identity(secret: &str) -> Result<PathBuf, LayoutError> {
     raw.push_str(secret);
     raw.push('\n');
     let result = fs::write(&path, raw.as_bytes()).map_err(|e| LayoutError::Io(e.to_string()));
-    zeroize::Zeroize::zeroize(&mut raw);
+    raw.zeroize();
     result?;
     set_owner_only(&path)?;
     Ok(path)
@@ -700,10 +702,98 @@ pub fn write_new_identity(secret: &str) -> Result<PathBuf, LayoutError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| LayoutError::Io(e.to_string()))?;
     }
-    let contents = format!("# envstow age identity — PRIVATE. Never commit or share.\n{secret}\n");
+    let contents = format!("{IDENTITY_HEADER}\n{secret}\n");
     fs::write(&path, contents).map_err(|e| LayoutError::Io(e.to_string()))?;
     set_owner_only(&path)?;
     Ok(path)
+}
+
+/// The header line envstow writes at the top of an identity file.
+const IDENTITY_HEADER: &str = "# envstow age identity — PRIVATE. Never commit or share.";
+
+/// Make `secret` the CURRENT key of the existing identity file: write it at the top, and keep
+/// every key already there below a dated `# retired` comment. Used by `rotate-key --new`.
+///
+/// Old keys are kept on purpose. They are the only keys that open old commits, and they still
+/// open every store not yet moved to the new key. [`read_identity_secrets`] returns PQ keys in
+/// file order, so the new key becomes the primary one (`pubkey`, `rotate-key`).
+///
+/// The file is replaced atomically — a temp file created owner-only (0600 on Unix) from the start,
+/// then renamed over the old one — so a crash can't leave a half-written identity, and the keys are
+/// never readable by others even briefly. No backup copy is made: that would be one more copy of
+/// every private key on disk.
+pub fn rotate_identity(secret: &str) -> Result<PathBuf, LayoutError> {
+    let path = identity_path();
+    let mut old = fs::read_to_string(&path).map_err(|_| LayoutError::NoIdentity(path.clone()))?;
+    let mut contents = format!(
+        "{IDENTITY_HEADER}\n{secret}\n# retired {} by `envstow rotate-key` — the keys below open \
+         older versions only.\n",
+        today_utc()
+    );
+    for line in old.lines() {
+        if line.trim() != IDENTITY_HEADER {
+            contents.push_str(line);
+            contents.push('\n');
+        }
+    }
+    old.zeroize();
+    let result = write_owner_only_atomic(&path, contents.as_bytes());
+    contents.zeroize();
+    result.map(|()| path)
+}
+
+/// Write `bytes` to `path` via a temp file that is owner-only from creation, then rename it over
+/// `path`. The rename is atomic on the same filesystem.
+fn write_owner_only_atomic(path: &Path, bytes: &[u8]) -> Result<(), LayoutError> {
+    use std::io::Write as _;
+    let io = |e: std::io::Error| LayoutError::Io(e.to_string());
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let _ = fs::remove_file(&tmp); // a leftover from an interrupted run
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts.open(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(io(e));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        io(e)
+    })?;
+    set_owner_only(path)
+}
+
+/// Today's date (UTC) as `YYYY-MM-DD`, for the `# retired` comment. Civil-from-days conversion
+/// (Howard Hinnant's algorithm) so the crate needs no date dependency.
+fn today_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    civil_date((secs / 86_400) as i64)
+}
+
+fn civil_date(days_since_epoch: i64) -> String {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 #[cfg(unix)]
@@ -914,6 +1004,14 @@ mod tests {
         ];
         let text = render_recipients(&recips);
         assert_eq!(parse_recipients(&text), recips);
+    }
+
+    #[test]
+    fn civil_date_matches_known_days() {
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(11_016), "2000-02-29");
+        assert_eq!(civil_date(20_437), "2025-12-15");
+        assert_eq!(civil_date(-1), "1969-12-31");
     }
 
     #[test]

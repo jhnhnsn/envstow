@@ -202,6 +202,14 @@ changing nothing, if anyone would lose access; `--force` drops them — only wit
 explicit say-so. Old commits stay readable by the legacy keys, so remind the human to rotate any
 secret that must stay safe long-term.
 
+## Rotating the human's own key
+
+Only when the human asks. `envstow rotate-key --new` in one project makes a new key and moves
+that store; plain `envstow rotate-key` moves each other project (it never makes a key, so a
+repeat is harmless). Commit `.envstow/` after each. If you see `(you, retired key)` in
+`list-recipients`, or a hint to run `rotate-key` after a write, that store hasn't been moved yet —
+tell the human; don't run `--new` on your own initiative.
+
 ## Removing a teammate
 
 ```bash

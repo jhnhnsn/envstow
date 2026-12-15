@@ -190,6 +190,13 @@ unlocked session. Prints **names only**. Exit = lock.
   Every profile is decrypted before anything is written; if any won't open, nothing changes —
   a removal that skipped a profile would leave the key able to read it. Removal prints the
   rotation reminder (removing a key only blocks future commits; rotate to truly revoke).
+- `envstow rotate-key [--new]` — rotate YOUR key. A key spans every store you use and envstow
+  can't enumerate them (only the human knows which repos), so it works one store at a time:
+  `--new` makes a new current key (first PQ key in the identity file; older keys kept below a
+  `# retired` comment, since they open history and unmoved stores), and plain `rotate-key` swaps
+  your older key for the current one in place, same label. Key creation is behind the flag so the
+  plain form is idempotent. A shared legacy store keeps your legacy key (removing it would lock
+  you out until `migrate`). Stragglers surface via `list-recipients` and a hint on writes.
 - `envstow list-recipients` — print the recipients (public keys only; safe under an agent), then
   check each profile against them. The age header can't name its recipients (a stanza
   holds an ephemeral share, not the key), only count them, so drift from the `recipients` file

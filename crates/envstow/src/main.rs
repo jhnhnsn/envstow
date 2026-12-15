@@ -135,6 +135,7 @@ fn main() {
         Some("list") => cmd_list(&args[1..]),
         Some("pubkey") => cmd_pubkey(&args[1..]),
         Some("keygen") => cmd_keygen(&args[1..]),
+        Some("rotate-key") => cmd_rotate_key(&args[1..]),
         Some("migrate") => cmd_migrate(&args[1..]),
         Some("unlock") => session::cmd_unlock(&args[1..]),
         Some("run") => session::cmd_run(&args[1..]),
@@ -1131,13 +1132,20 @@ fn cmd_list_recipients(args: &[String]) -> Cmd {
         if let Some(label) = &r.label {
             line.push_str(&format!("  {label}"));
         }
-        if ours.contains(&r.key) {
+        // Your current key is "(you)"; any other key from your identity file is one you've
+        // rotated away from (or a legacy key beside your PQ one).
+        if ours.first() == Some(&r.key) {
             line.push_str("  (you)");
+        } else if ours.contains(&r.key) {
+            line.push_str("  (you, retired key)");
         }
         println!("{line}");
     }
     if recipients.is_empty() {
         eprintln!("   (none)");
+    }
+    if let Some(hint) = store::rotation_hint(&recipients, &identities) {
+        eprintln!("\n{hint}");
     }
     let listed_me = recipients.iter().any(|r| ours.contains(&r.key));
 
@@ -1230,6 +1238,125 @@ fn cmd_reencrypt(args: &[String]) -> Cmd {
         return Err(AppError::msg("recipients file has no keys."));
     }
     reencrypt_store(&paths.store, &recipients)
+}
+
+/// `envstow rotate-key [--new]` — move the store in this directory from your older key(s) to your
+/// current key, re-encrypting every profile. With `--new`, first make a new key and make it your
+/// current one (older keys stay in the identity file, marked retired).
+///
+/// A key rotation spans every store you use, and envstow can't know them all, so this works on
+/// one store at a time: `--new` once, then plain `rotate-key` in each other project. The plain form
+/// is idempotent, which is why making a key is behind a flag — re-running a command that rotates
+/// every time would rotate twice. `list-recipients` and every write point at stores left behind.
+fn cmd_rotate_key(args: &[String]) -> Cmd {
+    let (sel, _profile, rest) = resolve_target(args)?;
+    let new = match rest.as_slice() {
+        [] => false,
+        [a] if a == "--new" => true,
+        _ => return Err(AppError::usage("usage: envstow rotate-key [--new]")),
+    };
+
+    if new {
+        if !layout::identity_path().exists() {
+            return Err(AppError::msg(
+                "no identity to rotate — run `envstow init` to make your first key.",
+            ));
+        }
+        // Parse the existing keys first: never rewrite an identity file we can't read.
+        store::load_identities()?;
+        let (public, mut secret) = crypto::generate_keypair();
+        let result = layout::rotate_identity(&secret);
+        secret.zeroize();
+        let path = result.map_err(|e| AppError::msg(format!("could not rotate your key: {e}")))?;
+        eprintln!(
+            "made a new post-quantum key ({}) and made it your current key in {}.\n\
+             \x20  Your older keys stay in that file, marked retired: they open old commits and \
+             every store\n\
+             \x20  you haven't moved yet.",
+            crypto::abbreviate_key(&public),
+            path.display()
+        );
+    }
+
+    let identities = store::load_identities()?;
+    let Some(current) = identities.first() else {
+        return Err(AppError::msg("identity file has no keys."));
+    };
+    if current.kind() == crypto::KeyKind::Legacy {
+        return Err(AppError::msg(
+            "your current key is legacy (non-post-quantum). Run `envstow rotate-key --new` to make \
+             a post-quantum one.",
+        ));
+    }
+    let current = current.public();
+    let ours: Vec<String> = identities.iter().map(crypto::AgeIdentity::public).collect();
+
+    // `--new` may run outside any project: the key rotation is the point, stores come after.
+    let located = layout::resolve_root(&sel).and_then(|(root, _)| {
+        layout::locate_in(&sel, layout::DEFAULT_PROFILE).map(|paths| (root, paths))
+    });
+    let (root, paths) = match located {
+        Ok(found) => found,
+        Err(_) if new => {
+            eprintln!(
+                "no store here. Now run `envstow rotate-key` in each project that uses your key."
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let recipients = layout::read_recipients(&paths.recipients).unwrap_or_default();
+
+    match store::plan_rotation(&recipients, &ours, &current) {
+        store::Rotation::NothingToDo => {
+            eprintln!("this store already uses your current key — nothing to do.");
+        }
+        store::Rotation::NotARecipient => {
+            return Err(AppError::msg(format!(
+                "none of your keys is a recipient of {}, so you can't re-key it.",
+                paths.recipients.display()
+            )));
+        }
+        store::Rotation::Rekey {
+            recipients: next,
+            removed,
+            kept_legacy,
+        } => {
+            change_recipients(&root, &paths.recipients, &next).map_err(|e| {
+                if new {
+                    AppError::msg(format!(
+                        "{e}\n  Your new key is already in place — fix that, then re-run \
+                         `envstow rotate-key` (without --new)."
+                    ))
+                } else {
+                    e
+                }
+            })?;
+            eprintln!(
+                "moved this store to your current key ({}); {removed} older key(s) of yours removed.",
+                crypto::abbreviate_key(&current)
+            );
+            if kept_legacy {
+                eprintln!(
+                    "   Your legacy key stays: this store still has other legacy keys, so it stays \
+                     on legacy\n\
+                     \x20  encryption. When everyone has a post-quantum key, run `envstow migrate`."
+                );
+            }
+            if store::is_committed_store(&paths.recipients) {
+                eprintln!(
+                    "   Commit it:  git add .envstow && git commit -m \"Rotate my key\" && git push"
+                );
+            }
+            eprintln!(
+                "\n⚠️  Your older key still opens every earlier version of this store. If its \
+                 private key was\n\
+                 stolen or exposed, delete it from your identity file and rotate every secret it \
+                 could open."
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `envstow migrate [--force]` — move the store to post-quantum keys: drop every legacy key from
@@ -1492,6 +1619,7 @@ fn print_help() {
          \x20 envstow list                     List secret NAMES (never values).\n\
          \x20 envstow pubkey [--clipboard]     Print (or copy) your age PUBLIC key, to share it.\n\
          \x20 envstow keygen                   Add a post-quantum key to your identity (keeps old keys).\n\
+         \x20 envstow rotate-key [--new]       Move this store to your current key (--new: make one first).\n\
          \x20 envstow unlock                   Interactive subshell with every secret set; `exit` locks.\n\
          \x20 envstow run [--only A,B] -- <c>  Run one command with all — or only the named — secrets.\n\
          \x20 envstow env [--off]              Load (or --off: unset) secrets in THIS shell: eval \"$(envstow env)\".\n\

@@ -2,6 +2,21 @@
 
 All notable changes to envstow are documented here. Versions follow [SemVer](https://semver.org).
 
+## 0.3.1
+
+### Added
+- **`envstow rotate-key [--new]`** — rotate your own key, one store at a time. `--new` makes a
+  new post-quantum key, makes it your current key, and moves the store in this directory to it;
+  plain `rotate-key` moves another store to your current key. Your old key is replaced in place,
+  under the same label, and every profile is re-encrypted. Old keys stay in the identity file
+  below a dated `# retired` comment, because they open every older commit and every project not
+  yet moved. Plain `rotate-key` never makes a key, so running it twice is harmless. On a shared
+  store still on legacy keys, your legacy key stays and the new key is added beside it, so you
+  aren't locked out before `migrate`. The identity file is rewritten atomically and owner-only.
+- **Stores left behind are flagged.** `list-recipients` marks an old key of yours as
+  `(you, retired key)`, and `set`/`delete` on a store that lists only an old key of yours print a
+  one-line hint to run `rotate-key`.
+
 ## 0.3.0
 
 **Post-quantum keys.** A committed store is ciphertext that every clone keeps forever, and the

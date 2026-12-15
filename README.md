@@ -674,6 +674,7 @@ appears when the store actually is in a git work tree.
 | `envstow list` | List secret **names** (never values). |
 | `envstow pubkey [--clipboard]` | Print (or copy, `-c`) your age **public** key, to share so a member can add you. |
 | `envstow keygen` | Add a post-quantum key to your identity, keeping any older key. Touches no store. |
+| `envstow rotate-key [--new]` | Move this store from your older key to your current one; `--new` makes a new current key first. See [Rotating your own key](#rotating-your-own-key). |
 | `envstow unlock` | Interactive subshell with every secret set as an env var; `exit` locks. |
 | `envstow run [--only A,B] -- <cmd>` | Run one command with all — or `--only` the named — secrets. Unknown names error before spawning. |
 | `envstow status` | Show whether you're in an unlocked shell, which profile, and the loaded secret **names** (never values; reads only env markers). |
@@ -876,6 +877,32 @@ identity file — it is the only key that opens those old versions.
 
 A store that is already post-quantum refuses a legacy key in `add-recipient`: the newcomer runs
 `envstow upgrade` and `envstow keygen` instead.
+
+## Rotating your own key
+
+Your key is per machine, and one key usually opens several projects. envstow can't know which, so
+rotation is one store at a time:
+
+```bash
+cd ~/github/project-a
+envstow rotate-key --new     # make a new key, make it current, move this store to it
+git add .envstow && git commit -m "Rotate my key" && git push
+
+cd ~/github/project-b
+envstow rotate-key           # move this store to your current key (no new key)
+git add .envstow && git commit -m "Rotate my key" && git push
+```
+
+- **Your old keys stay** in your identity file, below a `# retired` comment. They open every older
+  commit, and every project you haven't moved yet — nothing breaks mid-rotation.
+- **Each moved store** swaps your old key for the new one in place, under the same label, and
+  re-encrypts every profile. Running `rotate-key` again is a no-op; only `--new` makes a key.
+- **Finding stragglers:** `list-recipients` marks an old key as `(you, retired key)`, and any
+  write to such a store prints a one-line hint.
+- **A shared store still on legacy keys** keeps your legacy key and adds the new key beside it —
+  removing it would lock you out until the team runs `envstow migrate`.
+- **If a private key was stolen**, rotating isn't enough: its old key still opens every earlier
+  version of each store. Delete it from your identity file and rotate every secret it could open.
 
 ## Store format & version mismatches
 
