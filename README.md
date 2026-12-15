@@ -8,7 +8,8 @@ command line.
 
 - **Works solo, offline, no git.** A folder with `.envstow/` in it is all you need.
 - **Share it by committing it**, if you want to. The store is encrypted to each collaborator's
-  age public key, so it's safe in a repo. Everyone decrypts with their own private key.
+  age public key, so it's safe in a repo. Everyone decrypts with their own private key. This
+  repo's own [`.envstow/`](.envstow/) is a live example: one demo value, a post-quantum key.
 - **Or keep it out of the repo** — in your config dir, or a synced folder — reached by
   `--store <name>` / `--store-dir <path>`. Nothing committed can change which store a project
   uses, so a `git pull` can never swap your secrets underneath you. See [Stores](#stores).
