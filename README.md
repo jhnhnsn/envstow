@@ -6,6 +6,12 @@ An **age-encrypted key-value store that lives in a folder**, surfaced **by name*
 human nor an AI coding agent (Claude Code, Cursor, …) has to paste a secret's plaintext onto a
 command line.
 
+> **New in 0.3: post-quantum keys.** Every new key and every new store is now post-quantum, which
+> protects your secrets if a quantum computer ever breaks today's common encryption keys. Stores
+> made before 0.3.0 keep working, but you should
+> [move them to the new keys](#moving-an-older-store). 0.3.1 adds `envstow rotate-key` for
+> [rotating your own key](#rotating-your-own-key).
+
 - **Works solo, offline, no git.** A folder with `.envstow/` in it is all you need.
 - **Share it by committing it**, if you want to. The store is encrypted to each collaborator's
   age public key, so it's safe in a repo. Everyone decrypts with their own private key. This
@@ -686,7 +692,7 @@ appears when the store actually is in a git work tree.
 | `envstow remove-recipient <key\|label>` | Remove a collaborator; re-encrypt every profile (then **rotate**). Refuses, changing nothing, if any profile won't open with your key. Takes the full key, its label, a prefix of 16+ characters, or the `head…tail` form `list-recipients` shows. |
 | `envstow list-recipients` | List collaborators (public keys + labels; yours marked), then check each profile was encrypted to that many keys — flags any that needs `reencrypt`. A count check: it can't spot one key swapped for another, except your own. |
 | `envstow reencrypt` | Re-encrypt to the current `recipients` — after someone's key was added by hand or by their `init`. |
-| `envstow migrate [--force]` | Move a store made before 0.3.0 to post-quantum keys; see [Post-quantum keys](#post-quantum-keys). |
+| `envstow migrate [--force]` | Move a store made before 0.3.0 to post-quantum keys; see [Moving an older store](#moving-an-older-store). |
 | `envstow profile [create <name>]` | Show the current profile, or create a new one. |
 | `envstow upgrade [--check\|--yes]` | Upgrade envstow to the latest release (`--check` just reports). |
 | `envstow profiles` | List available profiles. |
@@ -848,27 +854,54 @@ this is "harvest now, decrypt later". [age itself now defaults to post-quantum k
 users to re-encrypt](https://age-encryption.org/pq-warning), and NIST deprecates X25519-style key
 exchange after 2030.
 
-**Moving a store made before 0.3.0** (one person runs the last step):
+There are two commands for changing keys:
+
+| Command | What it changes | When to use it |
+|---------|-----------------|----------------|
+| `envstow migrate` | The whole store: drops everyone's legacy keys | Once per shared store made before 0.3.0 |
+| `envstow rotate-key` | Only your own key, in one store | Any time you want a new key, or to move a store only you use |
+
+### Moving an older store
+
+**If you're the only one on it**, you don't need `migrate`:
 
 ```bash
-# Everyone, after `envstow upgrade`:
-envstow keygen                          # adds a PQ key to your identity; your old key stays
-envstow pubkey --clipboard              # send the PQ key to an existing member
+envstow upgrade
+envstow keygen                          # adds a PQ key to your identity, your old key stays
+envstow rotate-key                      # moves this store to it
+git add .envstow && git commit -m "Move secrets to post-quantum keys" && git push
+```
 
-# An existing member, for each person — use the SAME label they already have:
-envstow add-recipient "age1pq1…" alice
-envstow add-recipient "$(envstow pubkey)" me   # …and your own
+**If you share it**, each person adds a PQ key first, then one person runs `migrate`. Go one at a
+time and `git pull` before each step, since every step rewrites the store:
 
-# When everyone's PQ key is listed:
+```bash
+# Each person:
+envstow upgrade
+envstow keygen                          # adds a PQ key to your identity, your old key stays
+envstow rotate-key                      # lists your PQ key next to your old one, same label
+git add .envstow && git commit -m "Add my post-quantum key" && git push
+
+# One person, when everyone's PQ key is listed:
 envstow migrate                         # drops the legacy keys, re-encrypts every profile
 git add .envstow && git commit -m "Move secrets to post-quantum keys" && git push
 ```
 
-While `recipients` holds both kinds, the store **stays on the legacy keys** — age can't encrypt
-one file to both, and switching early would lock out anyone not yet listed with a PQ key. Every
-write says so, and `list-recipients` shows the count of each. `migrate` matches each legacy key to
-a PQ key by label; if someone has none, it changes nothing and names them (`--force` drops
-them). It also refuses if your own PQ key isn't listed.
+Someone can also send you their `envstow pubkey` and you add it for them with
+`envstow add-recipient "age1pq1…" alice`. Use the **same label** as their old key.
+
+Nobody loses access along the way. age can't encrypt one file to both kinds of key, so the store
+**stays on the legacy keys** until you run `migrate`. Every write says so, and `list-recipients`
+shows the count of each. After `migrate`, everyone needs envstow 0.3.0 or later.
+
+`migrate` stops and changes nothing if:
+
+- **Your own PQ key isn't listed.** It would lock you out, so `--force` doesn't skip this check.
+- **A legacy key has no PQ key with the same label.** It names who is missing. Add their key, or
+  use `--force` to drop them.
+- **Two people share a label.** `init` labels every key `me`, so this can happen. Give each person
+  their own label in `.envstow/recipients` (the `# name` after the key), the same one on both of
+  their keys, then run `migrate` again.
 
 **The past stays as it was.** `migrate` protects new versions of the store. Every earlier
 commit is still encrypted to the legacy keys. For a secret that must stay safe against a future
@@ -893,14 +926,18 @@ envstow rotate-key           # move this store to your current key (no new key)
 git add .envstow && git commit -m "Rotate my key" && git push
 ```
 
+- **Your current key** is the first PQ key in your identity file. `rotate-key --new` puts the new
+  one at the top. (`keygen` only adds a key if you don't have a PQ one yet.)
 - **Your old keys stay** in your identity file, below a `# retired` comment. They open every older
   commit, and every project you haven't moved yet — nothing breaks mid-rotation.
 - **Each moved store** swaps your old key for the new one in place, under the same label, and
   re-encrypts every profile. Running `rotate-key` again is a no-op; only `--new` makes a key.
 - **Finding stragglers:** `list-recipients` marks an old key as `(you, retired key)`, and any
   write to such a store prints a one-line hint.
-- **A shared store still on legacy keys** keeps your legacy key and adds the new key beside it —
-  removing it would lock you out until the team runs `envstow migrate`.
+- **A store where someone else still has a legacy key** keeps your legacy key and adds the
+  new key beside it. Removing it would lock you out until the team runs
+  [`envstow migrate`](#moving-an-older-store).
+- **If none of your keys is listed**, the command stops with an error. Ask a member to add you.
 - **If a private key was stolen**, rotating isn't enough: its old key still opens every earlier
   version of each store. Delete it from your identity file and rotate every secret it could open.
 
